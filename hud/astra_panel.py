@@ -175,7 +175,7 @@ class ModelPanel(QDialog):
         self.replays = {}
         self.skin = None
         self.rendered = self.session = self.choices_key = None
-        self.setWindowTitle('模型指纹 · Codex 用量浮窗')
+        self.setWindowTitle('模型指纹 · Astra-Take-me-away')
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setObjectName('modelPanel')
         frame = QVBoxLayout(self)
@@ -940,7 +940,7 @@ class ModelPanel(QDialog):
 
     def probe_notice(self):
         if self.host.auto_probe.review_enabled:
-            return '并发请求 3 次，仅被拒的组换语言补测一次，最多 6 次。存疑或不一致时用 ModelBank 复核，失败组按原题重试一次，额外消耗最多 6 次请求的额度或 API 费用。'
+            return '并发请求 3 次，仅被拒的组换语言补测一次，最多 6 次。存疑或不一致时由 ModelBank 复核，失败组原题重试一次。复核额外消耗额度或 API 费用，两库合计最多 12 次。'
         return '并发请求 3 次，仅被拒的组换语言补测一次，最多 6 次。消耗额度或 API 费用。'
 
     def save_target(self, *, follow=False):
@@ -1097,17 +1097,17 @@ class ModelPanel(QDialog):
             self.model_login = auto.login
             self.model_input.setText(auto.override)
         self.review_toggle.setChecked(auto.review_enabled)
-        self.ui.set(self.review_toggle, '✓ 已开启' if auto.review_enabled else '点击开启')
+        self.ui.set(self.review_toggle, '已开启' if auto.review_enabled else '已关闭')
         self.model_follow.setEnabled(not self.host._demo_mode and bool(auto.override or self.model_input.text()))
         status = self.ui('自定义模型' if auto.override else '跟随对话') + ' · ' + (target or self.ui('等待读取模型'))
         self.model_status.setText(self.model_status.fontMetrics().elidedText(status, Qt.ElideMiddle, max(130, self.width()-304)))
         self.model_status.setToolTip(target)
         self.ui.set(self.request_hint, self.probe_notice() + ' 不发送聊天正文，模型或档位未知时跳过。')
-        self.ui.set(self.auto_mode, '·  ' + auto.mode)
+        self.ui.set(self.auto_mode, auto.mode)
         self.all_off.setEnabled((enabled or auto.review_enabled) and not self.host._demo_mode)
         for toggle, checked in zip(self.toggles, (auto.daily, auto.new, auto.random)):
             toggle.setChecked(checked)
-            self.ui.set(toggle, '✓ 已开启' if checked else '点击开启')
+            self.ui.set(toggle, '已开启' if checked else '已关闭')
             toggle.setDisabled(self.host._demo_mode)
         hint = '自动抽检已关闭。'
         if enabled:
@@ -1576,16 +1576,20 @@ class ModelPanel(QDialog):
         line.addLayout(horizontal(label('全部抽检记录', 'section'), label('点选记录查看数字', 'sub'),
                                   None, self.probe_status))
         self.probe_records = self.record_table()
-        self.probe_records.setFixedHeight(116)
-        line.addWidget(self.probe_records)
+        # 有余量时多展示几条历史，矮窗口仍优先为抽测与样本留出空间。
+        self.probe_records.setMinimumHeight(116)
+        self.probe_records.setMaximumHeight(144)
+        line.addWidget(self.probe_records, 1)
         self.probe_heading = label('', 'section')
         self.probe_guide = label('', 'note', True)
         line.addWidget(self.probe_heading)
         line.addWidget(self.probe_guide)
         self.run_btn = button(f'并发抽测 {PROBE_COUNT} 组 · 使用额度', lambda: self.run_probe(False), 'primary')
+        self.run_btn.setMinimumWidth(220)
         self.stop_btn = button('停止', self.cancel)
         self.stop_btn.hide()
-        line.addLayout(horizontal(self.run_btn, self.stop_btn))
+        # 主操作按内容宽度靠左，不再铺满整行。
+        line.addLayout(horizontal(self.run_btn, self.stop_btn, None))
         self.route_hint = label('', 'note', True)
         self.route_hint.hide()
         line.addWidget(self.route_hint)
@@ -1646,18 +1650,20 @@ class ModelPanel(QDialog):
         surface, tile, fg, muted = (t[k] for k in ('surface', 'tile', 'fg', 'muted'))
         accent, edge = t['accent'], t['dim']
         ink = '#0b1723' if QColor(accent).lightnessF() > .50 else '#ffffff'
+        tone = QColor(accent)
+        tint = f'rgba({tone.red()},{tone.green()},{tone.blue()},0.14)'
         self.setStyleSheet(f"""
             QWidget {{font-family: "Microsoft YaHei UI"; font-size: 12px; color:{fg};}}
             QWidget#shell {{background:{surface}; border:1px solid {edge}; border-radius:15px;}}
             QScrollArea, QScrollArea > QWidget > QWidget, QStackedWidget, QLabel {{background: transparent;}}
             QScrollArea > QWidget {{background:{surface};}}
-            QLabel#title {{font-size:18px; font-weight:700;}}
-            QLabel#section {{font-size:13px; font-weight:650;}}
-            QLabel#signal {{font-size:16px; font-weight:700;}}
+            QLabel#title {{font-size:17px; font-weight:600;}}
+            QLabel#section {{font-size:13px; font-weight:600;}}
+            QLabel#signal {{font-size:16px; font-weight:600;}}
             QLabel#sub {{color:{muted}; font-size:11px;}}
             QLabel#note {{color:{muted}; font-size:12px;}}
             QLabel#field {{font-weight:500;}}
-            QLabel#metric {{color:{accent};font-size:13px;font-weight:700;}}
+            QLabel#metric {{color:{accent};font-size:13px;font-weight:600;}}
             QFrame#card {{background:{tile}; border-radius:9px;}}
             QFrame#rule {{background:{edge};}}
             QTreeWidget,QLineEdit,QPlainTextEdit,QComboBox,QPushButton,QSpinBox {{
@@ -1670,17 +1676,20 @@ class ModelPanel(QDialog):
             QTreeWidget::item:selected {{background:{tile}; color:{accent};}}
             QHeaderView::section {{background:{tile}; color:{muted}; font-size:11px; border:none; padding:5px 6px;}}
             QHeaderView {{background:{tile};}}
-            QPushButton {{font-weight:550;}}
+            QPushButton {{font-weight:normal;}}
             QPushButton#copySlot {{color:{accent}; padding:2px 8px; font-size:11px;}}
-            QPushButton#tab {{color:{muted}; background:{surface}; padding:7px 10px;}}
-            QPushButton#tab:checked {{background:{tile}; color:{accent}; border-color:{accent};}}
-            QPushButton#library {{background:{tile};color:{muted};padding:5px 12px;}}
-            QPushButton#library:checked {{background:{accent};color:{ink};font-weight:bold;border-color:{accent};}}
-            QPushButton#toggle {{background:{surface}; color:{accent};}}
-            QPushButton#toggle:checked {{background:{accent}; color:{ink}; border-color:{accent};}}
+            QPushButton#tab {{color:{muted}; background:transparent; border:0; border-bottom:2px solid {edge};
+                              border-radius:0; padding:7px 10px;}}
+            QPushButton#tab:checked {{color:{fg}; border-bottom-color:{accent}; font-weight:600;}}
+            QPushButton#tab:hover, QPushButton#tab:focus {{color:{accent};}}
+            QPushButton#tab:checked:focus {{border-bottom-color:{fg};}}
+            QPushButton#library {{background:transparent;color:{muted};padding:5px 12px;}}
+            QPushButton#library:checked {{background:{tint};color:{accent};border-color:{accent};}}
+            QPushButton#toggle {{background:transparent; color:{muted};}}
+            QPushButton#toggle:checked {{background:{tint}; color:{accent}; border-color:{accent};}}
             QPushButton#close {{background:transparent; color:{muted}; font-size:20px; padding:0; border:0;}}
             QPushButton#close:hover {{background:{tile}; color:{fg};}}
-            QPushButton#primary {{background:{accent}; color:{ink}; border-color:{accent}; font-weight:700; height:23px;}}
+            QPushButton#primary {{background:{accent}; color:{ink}; border-color:{accent}; font-weight:600; height:23px; padding:6px 18px;}}
             QPushButton:hover, QComboBox:hover, QPlainTextEdit:focus, QPushButton:focus {{
                 border:1px solid {accent}; color:{accent};}}
             QPushButton#primary:hover {{border-color:{fg}; color:{ink};}}

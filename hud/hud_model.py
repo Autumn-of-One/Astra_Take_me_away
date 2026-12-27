@@ -54,19 +54,24 @@ TOP_COLORS = (GREEN, '#ffb037', '#dd79ff')
 SMALL_COLOR = '#96a5b9'
 
 
+COMPACTION_LIMITS = (5, 10)
+MAX_COMPACTION_LIMIT = 999
+
+
 def _valid_compactions(count):
     return type(count) is int and count >= 0
 
 
-def compaction_status(count):
+def compaction_status(count, limits=COMPACTION_LIMITS):
     """有效的本机会话记录数才有状态，零次与尚无读数分开。"""
     if not _valid_compactions(count):
         return None
-    if count < 2:
-        return 'green', f'压缩{count}次：正常使用'
-    if count == 2:
-        return 'yellow', '压缩2次：紧张'
-    return ('orange' if count == 3 else 'red'), f'压缩{count}次：建议新开对话'
+    normal, tight = limits
+    if count <= normal:
+        return 'muted', f'压缩{count}次：正常使用'
+    if count <= tight:
+        return 'warn', f'压缩{count}次：紧张'
+    return 'danger', f'压缩{count}次：建议新开对话'
 
 
 def context_rows(snapshot, dark=True):
@@ -195,8 +200,8 @@ def short_duration(ms):
         return f'{ms/1000:.1f}s'
     seconds = int(ms // 1000)
     if seconds < 3600:
-        return f'{seconds//60}m{seconds%60:02d}s'
-    return f'{seconds//3600}h{seconds%3600//60:02d}m'
+        return f'{seconds//60}m {seconds%60:02d}s'
+    return f'{seconds//3600}h {seconds%3600//60:02d}m'
 
 
 def speed_label(mode):
@@ -300,6 +305,11 @@ def display_options(raw=None):
         options[group] = keys if len(keys) < len(modules) else []
     limit = raw.get('limit')
     options['limit'] = limit if type(limit) is int and 0 < limit < len(DISPLAY_GROUPS['full']) else 0
+    # 上限包含边界。旧配置或无效组合整组使用默认值，不改变其他显示偏好。
+    limits = raw.get('compaction_limits')
+    if (isinstance(limits, list) and len(limits) == 2 and all(_valid_compactions(n) for n in limits)
+            and limits[0] < limits[1] <= MAX_COMPACTION_LIMIT and tuple(limits) != COMPACTION_LIMITS):
+        options['compaction_limits'] = list(limits)
     for key in ('trend_color','wrench_color','ring_color'):
         color = raw.get(key)
         if isinstance(color, str) and (color == 'theme' or re.fullmatch('#[0-9a-fA-F]{6}', color)):
@@ -351,13 +361,12 @@ def quota_alert_level(gap):
 
 
 def quota_color(gap, dark=True):
-    """按额度与时间的百分点差分五档，档内渐变。"""
+    """正常档用中性灰，快慢四档按额度与时间的百分点差渐变。"""
     level = quota_alert_level(gap)
     if level == 'unknown':
         return '#8993a3'
     if level == 'normal':
-        colors = ('#ffe879', '#ffce39') if dark else ('#957700', '#936000')
-        return mix(*colors, (gap + 10) / 20)
+        return '#c9cdd3' if dark else '#4b525b'
     if level == 'abundant':
         colors = ('#009653', '#00b565') if dark else ('#00552f', '#00683a')
     elif level == 'surplus':

@@ -16,20 +16,23 @@ from hud_model import (
     clean_model_name,
     compact_tokens,
     compaction_status,
+    display_options,
     cost_detail_layout,
     cycle_view_mode,
     format_duration_ms,
     format_reset_countdown,
     hud_dimensions,
+    detail_layout,
     quota_alert_level,
     quota_color,
     quota_gap,
     reset_percent,
     reset_clock_text,
+    short_duration,
     recent_turn_history,
 )
 from telemetry import SessionTelemetry
-from test_telemetry import amount, end, obj, raw, snap, start
+from hud_fixtures import amount, end, obj, raw, snap, start
 
 HAS_PYSIDE6 = importlib.util.find_spec('PySide6') is not None
 
@@ -37,16 +40,24 @@ HAS_PYSIDE6 = importlib.util.find_spec('PySide6') is not None
 class HUDModelTests(unittest.TestCase):
     def test_compaction_status_uses_actual_nonnegative_integer_count(self):
         for count, level, tip in (
-            (0, 'green', '压缩0次：正常使用'), (1, 'green', '压缩1次：正常使用'),
-            (2, 'yellow', '压缩2次：紧张'), (3, 'orange', '压缩3次：建议新开对话'),
-            (4, 'red', '压缩4次：建议新开对话'), (5, 'red', '压缩5次：建议新开对话'),
-            (12, 'red', '压缩12次：建议新开对话'), (123456, 'red', '压缩123456次：建议新开对话'),
+            (0, 'muted', '压缩0次：正常使用'), (1, 'muted', '压缩1次：正常使用'),
+            (5, 'muted', '压缩5次：正常使用'), (6, 'warn', '压缩6次：紧张'),
+            (10, 'warn', '压缩10次：紧张'), (11, 'danger', '压缩11次：建议新开对话'),
+            (12, 'danger', '压缩12次：建议新开对话'), (123456, 'danger', '压缩123456次：建议新开对话'),
         ):
             with self.subTest(count=count):
                 self.assertEqual(compaction_status(count), (level, tip))
         for value in (None, False, True, -1, 0.0, 2.5, float('nan'), '3', []):
             with self.subTest(value=value):
                 self.assertIsNone(compaction_status(value))
+
+    def test_compaction_limits_validate_both_boundaries(self):
+        for bad in (None, [], [3], [False, 4], [1, '3'], [-1, 2], [3, 3], [6, 2], [0, 1000]):
+            opts = display_options(dict(compaction_limits=bad, rate_mode='total'))
+            self.assertNotIn('compaction_limits', opts)
+            self.assertEqual(opts['rate_mode'], 'total')
+        limits = display_options(dict(compaction_limits=[0, 1]))['compaction_limits']
+        self.assertEqual([compaction_status(n, limits)[0] for n in (0, 1, 2)], ['muted', 'warn', 'danger'])
 
     def test_compactions_wait_for_both_snapshot_and_count(self):
         perf = dict(context_window=dict(used=300, limit=1000, free=700, percent=30))
@@ -64,7 +75,7 @@ class HUDModelTests(unittest.TestCase):
     def test_compaction_english_singular_plural_and_advice(self):
         from ui_language import english
         for count, text in ((0, '0 compactions: Continue as usual'), (1, '1 compaction: Continue as usual'),
-                            (2, '2 compactions: Getting tight'), (3, '3 compactions: Consider starting a new chat'),
+                            (6, '6 compactions: Getting tight'), (11, '11 compactions: Consider starting a new chat'),
                             (123456, '123456 compactions: Consider starting a new chat')):
             self.assertEqual(english(compaction_status(count)[1]), text)
 
@@ -78,6 +89,9 @@ class HUDModelTests(unittest.TestCase):
         self.assertEqual(format_duration_ms(18400), '18.4s')
         self.assertEqual(format_duration_ms(12400, provisional=True), '~12.4s')
         self.assertEqual(format_duration_ms(84000), '1m 24s')
+        self.assertEqual(short_duration(653000), '10m 53s')
+        self.assertEqual(short_duration(3900000), '1h 05m')
+        self.assertEqual(short_duration(250), '250ms')
         self.assertEqual(format_reset_countdown(None), '')
         self.assertEqual(format_reset_countdown(1000, now=1000), '待刷新')
         self.assertEqual(format_reset_countdown(1000 + 7500, now=1000), '2小时05分后重置')
@@ -118,15 +132,14 @@ class HUDModelTests(unittest.TestCase):
                 elif gap > 10:
                     self.assertGreater(g, max(r, b))
                 else:
-                    self.assertGreater(min(r, g), b)
-                    self.assertGreater(r, g)
+                    self.assertEqual(color, '#c9cdd3' if dark else '#4b525b')
             self.assertEqual(len({quota_color(g, dark) for g in (-31, -30, -15, 0, 15, 30, 31, None)}), 8)
 
     def test_quota_bar_colors_distinguish_both_extremes(self):
-        deep_green, light_green, yellow, pink, red = (
+        deep_green, light_green, neutral, pink, red = (
             bytes.fromhex(quota_color(gap)[1:]) for gap in (40, 20, 0, -20, -40))
         self.assertLess(sum(deep_green), sum(light_green))
-        self.assertGreater(yellow[1], yellow[2])
+        self.assertLessEqual(max(neutral) - min(neutral), 10)
         self.assertGreater(pink[1], red[1])
         self.assertGreater(pink[2], red[2])
         self.assertGreater(red[0], 240)
@@ -330,6 +343,21 @@ class HUDModelTests(unittest.TestCase):
         self.assertEqual((x + 344, y + 340), (-32, 1002))
         self.assertGreaterEqual(x, -1920)
         self.assertLessEqual(x + 344, 0)
+
+    def test_quota_layout_reflows_without_moving_speed_or_trend(self):
+        # 以 Qt 绘制和命中区域共用的布局验证，覆盖无快照、一行、双周期及用户隐藏额度。
+        empty, single, double = [detail_layout(n, False, True) for n in (0, 1, 2)]
+        hidden = detail_layout(2, False, True, hidden={'quota'})
+        self.assertGreater(empty.quotas.height, 0)
+        self.assertLess(empty.quotas.height, single.quotas.height)
+        self.assertEqual(double.quotas.height, 2 * single.quotas.height)
+        self.assertEqual(hidden.quotas.height, 0)
+        self.assertEqual(hidden.quota_title.height, 0)
+        for layout in (empty, single, double, hidden):
+            self.assertEqual((layout.speed, layout.trend), (double.speed, double.trend))
+            self.assertGreaterEqual(layout.cost_title.top, layout.quotas.bottom)
+        self.assertLess(hidden.height, empty.height)
+        self.assertEqual(hud_dimensions('compact', 0, False), hud_dimensions('compact', 2, False))
 
     def test_view_mode_cycle_and_dimensions(self):
         self.assertEqual(cycle_view_mode('auto'), 'compact')

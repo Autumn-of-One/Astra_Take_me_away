@@ -35,7 +35,7 @@ from composer import pace_ink
 from dubias_local import PROBE_COUNT, TurnRanking, guard_subscription, native_codex
 from auto_probe import AutoProbe, INSTALL_REASONS, REVIEW
 from hud_model import (
-    DETAIL_WIDTH, METRICS_HEIGHT, VIEW_MODES, DISPLAY_GROUPS, context_rows, cost_buttons, cost_detail_layout,
+    DETAIL_WIDTH, HUD_NAME, METRICS_HEIGHT, VIEW_MODES, DISPLAY_GROUPS, context_rows, cost_buttons, cost_detail_layout,
     detail_layout, hud_dimensions,
 )
 from native_window import apply_acrylic, configure_hwnd, show_hwnd_noactivate
@@ -238,7 +238,7 @@ class QtHUDWindow(QWidget, RuntimeEngine, DialogActions, HUDPainting):
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WA_ShowWithoutActivating, True)
         self.setMouseTracking(True)
-        self._ui_set_title('Codex 用量浮窗' + (' · 体验预览' if demo else (' · ' + thread[:8] if thread else '')))
+        self._ui_set_title(HUD_NAME + (' · 体验预览' if demo else (' · ' + thread[:8] if thread else '')))
 
         self._menu_open = False
         self._press_pos = None
@@ -262,6 +262,7 @@ class QtHUDWindow(QWidget, RuntimeEngine, DialogActions, HUDPainting):
         self.install_reason = ''
         self.auto_probe = AutoProbe(self.meter.home, self.meter.data, demo=self._demo_mode)
         self._acrylic_key = None
+        self._acrylic_active = False
         self._toast_text = ''
         self._toast_until = 0.0
         self._pulse_phase = 0.0
@@ -365,7 +366,7 @@ class QtHUDWindow(QWidget, RuntimeEngine, DialogActions, HUDPainting):
         if key == self._acrylic_key:
             return
         self._acrylic_key = key
-        apply_acrylic(
+        applied = apply_acrylic(
             int(self.winId()),
             enabled=use_acrylic,
             tint_abgr=theme.get('acrylic_abgr', 0xB8121620),
@@ -373,6 +374,10 @@ class QtHUDWindow(QWidget, RuntimeEngine, DialogActions, HUDPainting):
             height=key[3],
             radius=key[4],
         )
+        active = use_acrylic and applied
+        if active != self._acrylic_active:
+            self._acrylic_active = active
+            self.update()
 
     # --- RuntimeEngine UI hooks ---
     def _ui_set_title(self, title):
@@ -768,7 +773,7 @@ class QtHUDWindow(QWidget, RuntimeEngine, DialogActions, HUDPainting):
                 dark=dark_bg,
                 bg=sampled['bg'],
                 surface=sampled['bg'],
-                surface_alpha=249 if self._display_state == 'expanded' else (172 if self.hover or self._display_state != 'pill' else 118),
+                surface_alpha=172 if self.hover else 118,
                 tile=mix(sampled['fg'], sampled['bg'], 0.12),
                 tile_alpha=155,
                 fg=sampled['fg'],
@@ -777,12 +782,14 @@ class QtHUDWindow(QWidget, RuntimeEngine, DialogActions, HUDPainting):
                 dim=sampled['dim'],
                 border=sampled['fg'],
                 border_alpha=46,
-                accent='#38bdf8' if dark_bg else '#0284c7',
-                live='#34d399' if dark_bg else '#059669',
-                ok='#34d399' if dark_bg else '#059669',
-                warn='#fbbf24' if dark_bg else '#d97706',
-                danger='#f87171' if dark_bg else '#dc2626',
             )
+            # 状态色沿用同明暗的固定主题，透明底只改变底色和文字。
+            semantic = hud_theme('obsidian' if dark_bg else 'frosted')
+            base.update({key: semantic[key] for key in ('accent', 'live', 'ok', 'warn', 'danger')})
+        # 反色面板只取周围底色，不叠印底下的文字。Windows 接受亚克力请求
+        # 也不保证实际模糊，卡片仍需遮住高对比文本。胶囊保留原有透明度。
+        if self._display_state != 'pill':
+            base['surface_alpha'] = 252 if base['acrylic'] and self._acrylic_active else 255
         return base
 
     def _set_hover(self, inside, force=False):
@@ -1206,6 +1213,11 @@ class QtHUDWindow(QWidget, RuntimeEngine, DialogActions, HUDPainting):
                 self._trigger_action('expand-pill')
         if not self.closed:
             self._hover_after_input()
+            # 缩放可能移动了窗口原点，按释放后的实际坐标恢复指针。
+            if action and action.startswith('resize-'):
+                pos = self.mapFromGlobal(event.globalPosition())
+                if self.rect().contains(pos.toPoint()):
+                    self._update_pointer_target(self._logical_pos(pos))
 
     def wheelEvent(self, event):
         if event.modifiers() & Qt.ControlModifier:
@@ -1220,6 +1232,8 @@ class QtHUDWindow(QWidget, RuntimeEngine, DialogActions, HUDPainting):
     def enterEvent(self, event):
         if self.visible and self.app_active:
             self._set_hover(True)
+            if self._press_pos is None and not self._menu_open and not self.selector:
+                self._update_pointer_target(self._logical_pos(event.position()))
         super().enterEvent(event)
 
     def leaveEvent(self, event):
@@ -1235,6 +1249,10 @@ class QtHUDWindow(QWidget, RuntimeEngine, DialogActions, HUDPainting):
             return
         self._press_pos = None
         self._pressed_action = None
+        # 缩放或移动后重算指针；原地点击仍保留上下文命中，以便静止时刷新提示。
+        if self.resize_state or self.drag_offset is not None:
+            self._hover_target = None
+            self.setCursor(Qt.ArrowCursor)
         if self.resize_state:
             state = self.resize_state
             self.resize_state = None
@@ -1252,7 +1270,6 @@ class QtHUDWindow(QWidget, RuntimeEngine, DialogActions, HUDPainting):
             self.save_preferences()
         if self._morph_anim.state() == QVariantAnimation.Paused:
             self._morph_anim.resume()
-        self.setCursor(Qt.ArrowCursor)
 
     def set_language(self, choice):
         self.ui.choose(choice)
