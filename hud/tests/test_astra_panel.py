@@ -76,7 +76,32 @@ class PanelTests(unittest.TestCase):
                 self.assertIsNone(panel.task)
                 panel.reject()
 
-    def test_two_tabs_switch_library_and_jump_below_automatic_history(self):
+    def test_summary_is_single_line_and_empty_pages_do_not_repeat_the_count(self):
+        from auto_probe import Probe, Turn
+        from PySide6.QtCore import QPoint
+        self.click_region('model-probe')
+        panel = self.win._watch_dialog
+        self.assertTrue(panel.probe_empty.isVisible())
+        self.assertFalse(panel.probe_status.isVisible())
+        QTest.mouseClick(panel.bank_choice, Qt.LeftButton)
+        self.assertTrue(panel.bank_empty.isVisible())
+        self.assertFalse(panel.bank_count.isVisible())
+        QTest.mouseClick(panel.config_tab, Qt.LeftButton)
+        row = Probe(Turn('local','current',1,False,'high'), '每日首轮', 'gpt-6.3-astra',
+                    attempts=1, finished_at=2, winner='gpt-6.3-astra', used=3, confidence=.99)
+        self.win.auto_probe.history.append(row)
+        panel.refresh()
+        self.app.processEvents()
+        summary = panel.auto_status
+        self.assertFalse(summary.wordWrap())
+        self.assertIn('一致', summary.text())
+        self.assertIn(summary.text(), summary.toolTip())
+        self.assertGreater(summary.width(), summary.fontMetrics().horizontalAdvance(summary.text()))
+        self.assertLess(summary.geometry().right(), panel.history_link.geometry().left())
+        QTest.mouseClick(panel.audit_toggle, Qt.LeftButton, pos=panel.audit_toggle.rect().topRight()+QPoint(-8,10))
+        self.assertTrue(panel.live_section.isVisible())
+
+    def test_two_tabs_with_inline_audit_and_history_without_sampling(self):
         from auto_probe import Probe, Turn
         w = self.win
         w.auto_probe.history.append(Probe(Turn('local','t',1,False,'high'), 'ModelBank 原题',
@@ -85,7 +110,7 @@ class PanelTests(unittest.TestCase):
         p = w._watch_dialog
         with patch('astra_panel.Detection') as dubias, patch('astra_panel.ModelBankRun') as bank:
             self.assertEqual(p.stack.count(), 2)
-            self.assertEqual([p.probe_tab.text(),p.config_tab.text()], ['数字指纹','指纹配置'])
+            self.assertEqual([p.probe_tab.text(),p.config_tab.text()], ['数字指纹','抽检设置'])
             self.assertTrue(p.dubias_choice.isChecked() and p.dubias_open.isVisible())
             self.assertTrue(p.run_btn.isVisible() and not p.bank_run.isVisible())
             QTest.mouseClick(p.bank_choice, Qt.LeftButton)
@@ -94,19 +119,30 @@ class PanelTests(unittest.TestCase):
             QTest.mouseClick(p.config_tab, Qt.LeftButton)
             QTest.qWait(40)
             self.assertFalse(p.bank_choice.isVisible())
-            self.assertIs(p.live_section.parentWidget(), p.grade_hint.parentWidget())
-            self.assertGreater(p.live_section.y(),p.grade_hint.geometry().bottom())
-            self.assertGreater(p.grade_hint.y(),p.auto_table.geometry().bottom())
-            QTest.mouseClick(p.jump_live, Qt.LeftButton)
-            self.assertGreater(p.config_scroll.verticalScrollBar().value(), 0)
+            self.assertTrue(p.history_link.isVisible())
+            self.assertIn('ModelBank', p.auto_status.text())
+            self.assertFalse(p.live_section.isVisible())
+            self.assertTrue(p.audit_toggle.isVisible())
+            height = p.height()
+            QTest.mouseClick(p.audit_toggle, Qt.LeftButton)
+            QTest.qWait(50)
+            self.assertEqual(p.height(), height)
+            self.assertIs(p.stack.currentWidget(), p.config_scroll)
+            self.assertTrue(p.live_section.isVisible())
             self.assertTrue(p.config_scroll.viewport().rect().contains(
                 p.title.mapTo(p.config_scroll.viewport(),p.title.rect().center())))
+            QTest.mouseClick(p.audit_toggle, Qt.LeftButton)
+            QTest.qWait(30)
+            self.assertFalse(p.live_section.isVisible())
+            self.assertEqual(p.config_scroll.verticalScrollBar().value(), 0)
             QTest.mouseClick(p.probe_tab, Qt.LeftButton)
             self.assertTrue(p.bank_choice.isChecked())
             QTest.mouseClick(p.dubias_choice, Qt.LeftButton)
             self.assertTrue(p.run_btn.isVisible())
             QTest.mouseClick(p.config_tab, Qt.LeftButton)
-            table = p.auto_table
+            QTest.mouseClick(p.history_link, Qt.LeftButton)
+            self.assertTrue(p.grade_hint.isVisible())
+            table = p.probe_records
             QTest.mouseClick(table.viewport(), Qt.LeftButton, pos=table.visualItemRect(table.topLevelItem(0)).center())
             self.assertTrue(p.bank_choice.isChecked() and p.bank_open.isVisible())
             self.assertIs(p.bank_source, w.auto_probe.history[0])
@@ -127,6 +163,7 @@ class PanelTests(unittest.TestCase):
         self.assertIn('取自当时设置', tip)
         panel = self.win._watch_dialog
         self.assertTrue(panel.isVisible())
+        QTest.mouseClick(panel.audit_toggle, Qt.LeftButton)
         self.assertEqual(panel.table.topLevelItemCount(), 1)
         self.win.loading = True
         self.win.draw()
@@ -176,7 +213,7 @@ class PanelTests(unittest.TestCase):
         self.assertEqual(panel.stack.currentIndex(), 0)
         self.assertIsNone(panel.task)
 
-    def test_live_reference_and_manual_probe_follow_high(self):
+    def test_live_reference_keeps_high_and_manual_probe_defaults_to_medium(self):
         t = SessionTelemetry(Path('unused'), 'local')
         t.consume(dict(type='event_msg', payload=dict(type='task_started', turn_id='t')))
         t.consume(dict(type='turn_context', payload=dict(model=TARGET, effort='high', turn_id='t')))
@@ -185,19 +222,66 @@ class PanelTests(unittest.TestCase):
         self.win.accept_tail(t)
         self.click_region('model-watch')
         panel = self.win._watch_dialog
+        self.assertEqual(panel.identity.text(), '独立抽测  ·  中')
+        QTest.mouseClick(panel.audit_toggle, Qt.LeftButton)
         self.assertEqual(panel.title.text(), '设置相符')
-        self.assertIn('High', panel.identity.text())
+        self.assertIn('High', panel.audit_effort.text())
+        self.assertEqual(panel.identity.text(), '独立抽测  ·  中')
         self.assertEqual(panel.table.topLevelItem(0).text(2), 'High*')
         QTest.mouseClick(panel.probe_tab, Qt.LeftButton)
-        self.assertIn('High', panel.identity.text())
+        self.assertIn('Medium', panel.identity.text())
         with patch('astra_panel.Detection') as run:
             QTest.mouseClick(panel.run_btn, Qt.LeftButton)
-            run.assert_called_once_with(effort='high', home=self.win.meter.home, provider='', target=TARGET)
+            run.assert_called_once_with(effort='medium', home=self.win.meter.home, provider='', target=TARGET)
             self.assertIn('并发采集 3 组', panel.result_msg.text())
             panel.cancel()
         QTest.mouseClick(panel.config_tab, Qt.LeftButton)
-        self.assertIn('High', panel.identity.text())
+        self.assertTrue(panel.live_section.isVisible())
+        self.assertIn('High', panel.audit_effort.text())
+        self.assertEqual(panel.identity.text(), '独立抽测  ·  中')
         self.assertNotIn('Max', panel.message.text())
+
+    def test_effort_selector_controls_both_libraries_without_changing_the_chat(self):
+        w = self.win
+        auto = w.auto_probe
+        auto.home.mkdir(parents=True, exist_ok=True)
+        (auto.home/'auth.json').touch()
+        auto.reset_login()
+        auto.configure(False, False)
+        self.load_turn()
+        self.click_region('model-watch')
+        panel = w._watch_dialog
+        choice = panel.effort_choice
+        self.assertEqual(choice.currentData(), 'medium')
+        with patch('astra_panel.Detection') as dubias, patch('astra_panel.ModelBankRun') as bank:
+            QTest.keyClick(choice, Qt.Key_Up)
+            self.assertEqual(auto.effort_mode, 'low')
+            w.set_language('en')
+            self.assertEqual(choice.currentText(), 'Low')
+            self.assertEqual(choice.itemText(0), 'Follow chat')
+            w.set_language('zh')
+            self.assertIn('低', choice.currentText())
+            dubias.assert_not_called()
+            bank.assert_not_called()
+            self.assertFalse(auto.enabled)
+            QTest.mouseClick(panel.probe_tab, Qt.LeftButton)
+            self.assertIn('Low', panel.run_btn.text())
+            QTest.mouseClick(panel.run_btn, Qt.LeftButton)
+            self.assertEqual(dubias.call_args.kwargs['effort'], 'low')
+            self.assertEqual(panel.pending_probe.source.effort, 'low')
+            panel.cancel()
+            QTest.mouseClick(panel.bank_choice, Qt.LeftButton)
+            self.assertIn('Low', panel.bank_run.text())
+            bank.return_value.phase = '取题'
+            QTest.mouseClick(panel.bank_run, Qt.LeftButton)
+            self.assertEqual(bank.call_args.kwargs['effort'], 'low')
+            panel.cancel()
+            QTest.mouseClick(panel.config_tab, Qt.LeftButton)
+            QTest.keyClick(choice, Qt.Key_Home)
+            self.assertEqual(auto.effort_mode, 'follow')
+            QTest.mouseClick(panel.probe_tab, Qt.LeftButton)
+            self.assertIn('High', panel.run_btn.text())
+            self.assertEqual(w.model_watch[1]['probe_effort'], 'high')
 
     def test_custom_provider_follows_current_turn_and_explains_unsupported_model(self):
         import json
@@ -218,11 +302,11 @@ class PanelTests(unittest.TestCase):
             task.manual = task.used_compat = False
             task.cli_version = '0.179.0'
             task.start = 1
-            task.effort = 'high'
+            task.effort = 'medium'
             task.proc.poll.return_value = 0
             task.read.side_effect = ProbeError('模型不可用', 'model_not_found')
             QTest.mouseClick(panel.run_btn, Qt.LeftButton)
-            run.assert_called_once_with(effort='high',home=self.win.meter.home,provider='custom', target=TARGET)
+            run.assert_called_once_with(effort='medium',home=self.win.meter.home,provider='custom', target=TARGET)
             panel.poll_probe()
             self.assertIn('模型不可用',panel.result_title.text())
             self.assertIn('model_not_found',panel.result_msg.text())
@@ -246,7 +330,7 @@ class PanelTests(unittest.TestCase):
         panel = win._watch_dialog
         self.assertIn('Vendor/Alpha', panel.identity.text())
         QTest.mouseClick(panel.config_tab,Qt.LeftButton)
-        self.assertIn('额外消耗',panel.request_hint.text())
+        self.assertIn('额外消耗',panel.request_hint.toolTip())
         self.assertTrue(panel.review_toggle.isChecked())
         QTest.mouseClick(panel.review_toggle,Qt.LeftButton)
         self.assertFalse(auto.review_enabled)
@@ -258,7 +342,7 @@ class PanelTests(unittest.TestCase):
             QTest.mouseClick(panel.probe_tab,Qt.LeftButton)
             self.assertIn('vendor/Beta-2',panel.identity.text())
             task = run.return_value
-            task.start,task.effort = time.monotonic(),'high'
+            task.start,task.effort = time.monotonic(),'medium'
             task.manual=task.used_compat=False
             task.proc.poll.return_value=0
             task.read.return_value=dict(used=3,counts=[300]*3,bank=84,ranked=[('other',.98),('test',.02)])
@@ -268,11 +352,13 @@ class PanelTests(unittest.TestCase):
             self.assertIsNone(win._latest_probe())
             QTest.mouseClick(panel.config_tab,Qt.LeftButton)
             QTest.mouseClick(panel.model_follow,Qt.LeftButton)
+            panel.effort_choice.setCurrentIndex(panel.effort_choice.findData('low'))
             self.assertFalse(auto.override)
             self.assertIn('Vendor/Alpha',panel.model_status.text())
             bank.return_value.phase='取题'
             auto.tick()
             self.assertEqual(bank.call_args.kwargs['target'],'vendor/Beta-2')
+            self.assertEqual(bank.call_args.kwargs['effort'],'medium')
             QTest.mouseClick(panel.review_toggle,Qt.LeftButton)
             self.assertIsNone(auto.running)
             bank.return_value.close.assert_called_once()
@@ -544,7 +630,7 @@ class PanelTests(unittest.TestCase):
             launch.assert_not_called()
             task = launch.return_value
             task.manual = task.used_compat = task.native_url = False
-            task.effort = 'high'
+            task.effort = 'medium'
             task.start = time.monotonic()
             task.started = True
             task.phase = '正在并发抽测 3 组'
@@ -557,7 +643,7 @@ class PanelTests(unittest.TestCase):
             self.assertFalse(p.bank_run.isEnabled())
             self.assertIn('并发',p.bank_status.text())
             p.poll_probe()
-            launch.assert_called_once_with(home=auto.home,provider='',effort='high', target=TARGET)
+            launch.assert_called_once_with(home=auto.home,provider='',effort='medium', target=TARGET)
             manual.assert_not_called()
             cb.assert_not_called()
             visit.assert_not_called()
@@ -619,13 +705,13 @@ class PanelTests(unittest.TestCase):
             task = start.return_value
             task.manual = task.used_compat = False
             task.start=time.monotonic()
-            task.effort='high'
+            task.effort='medium'
             task.proc.poll.return_value=0
             task.bank_reply=reply
             task.read.return_value=dict(used=3,counts=[310,320,330],bank=84,ranked=[(TARGET,.85),('other',.15)])
             QTest.mouseClick(panel.bank_confirm,Qt.LeftButton)
             QTest.mouseClick(panel.bank_run,Qt.LeftButton)
-            start.assert_called_once_with(effort='high',home=auto.home,provider='',bank_task=text, target=TARGET)
+            start.assert_called_once_with(effort='medium',home=auto.home,provider='',bank_task=text, target=TARGET)
             self.assertFalse(panel.bank_run.isEnabled())
             panel.poll_probe()
             clipboard.return_value.setText.assert_not_called()
@@ -668,7 +754,7 @@ class PanelTests(unittest.TestCase):
             panel.refresh_effort()
             self.assertTrue(panel.run_btn.isEnabled())
             QTest.mouseClick(panel.run_btn, Qt.LeftButton)
-            run.assert_called_once_with(effort='high', home=self.win.meter.home, provider='', target=TARGET)
+            run.assert_called_once_with(effort='medium', home=self.win.meter.home, provider='', target=TARGET)
             panel.cancel()
 
     def test_first_launch_auto_tab_and_disable(self):
@@ -683,7 +769,7 @@ class PanelTests(unittest.TestCase):
         QTest.mouseClick(panel.config_tab, Qt.LeftButton)
         self.assertEqual([b.isChecked() for b in panel.toggles], [True, True, True])
         self.assertEqual(panel.rate.value(), 20)
-        self.assertIn('并发请求 3 次', panel.request_hint.text())
+        self.assertIn('并发请求 3 次', panel.request_hint.toolTip())
         QTest.mouseClick(panel.all_off, Qt.LeftButton)
         restored = AutoProbe(win.meter.home, win.meter.data)
         self.addCleanup(restored.close)
@@ -702,8 +788,8 @@ class PanelTests(unittest.TestCase):
             QTest.mouseClick(panel.config_tab, Qt.LeftButton)
             self.assertEqual([b.isChecked() for b in panel.toggles], [True, True, True])
             self.assertEqual(panel.rate.value(), 20)
-            self.assertIn('并发请求 3 次', panel.request_hint.text())
-            self.assertIn('仅被拒的组换语言补测一次', panel.request_hint.text())
+            self.assertIn('并发请求 3 次', panel.request_hint.toolTip())
+            self.assertIn('仅被拒的组换语言补测一次', panel.request_hint.toolTip())
             detect.assert_not_called()
 
     def test_auto_tab_after_login_change_is_independent_of_manual_probe(self):
@@ -735,7 +821,7 @@ class PanelTests(unittest.TestCase):
             QTest.keyClicks(panel.rate, '37')
             QTest.keyClick(panel.rate, Qt.Key_Return)
             self.assertEqual(win.auto_probe.mode, '随机 37%')
-            self.assertIn('并发请求 3 次', panel.request_hint.text())
+            self.assertIn('并发请求 3 次', panel.request_hint.toolTip())
             QTest.mouseClick(panel.all_off, Qt.LeftButton)
             self.assertFalse(any(btn.isChecked() for btn in panel.toggles))
             self.assertFalse(win.auto_probe.enabled)
@@ -754,7 +840,7 @@ class PanelTests(unittest.TestCase):
         QTest.mouseClick(panel.clear_btn, Qt.LeftButton)
         self.assertEqual(panel.probe_records.topLevelItemCount(), 1)
         QTest.mouseClick(panel.config_tab, Qt.LeftButton)
-        self.assertEqual(panel.auto_table.topLevelItem(0).text(2), '随机 37%')
+        self.assertIn('随机 37%', panel.auto_status.text())
         self.win.auto_probe.history.clear()
         QTest.mouseClick(panel.probe_tab, Qt.LeftButton)
         self.assertFalse(panel.probe_records.isVisible())
@@ -790,7 +876,8 @@ class PanelTests(unittest.TestCase):
         panel.refresh()
         self.assertEqual(panel.inputs[0].toPlainText(), next_probe.samples[0]['text'])
         QTest.mouseClick(panel.config_tab, Qt.LeftButton)
-        table = panel.auto_table
+        QTest.mouseClick(panel.history_link, Qt.LeftButton)
+        table = panel.probe_records
         QTest.mouseClick(table.viewport(), Qt.LeftButton, pos=table.visualItemRect(table.topLevelItem(1)).center())
         self.assertIs(panel.stack.currentWidget(), panel.digital)
         self.assertIs(panel.sample_source, first)
@@ -868,7 +955,7 @@ class PanelTests(unittest.TestCase):
             win.arm_install_probe(QSettings(marker, QSettings.IniFormat))
             win._check_install_probe(watch, False)
             auto.tick()
-            detect.assert_called_once_with(home=auto.home, effort='high', provider='custom', target=TARGET)
+            detect.assert_called_once_with(home=auto.home, effort='medium', provider='custom', target=TARGET)
             # 同版本重装产生新标记，即使当前对话未改变也应再测。
             settings.setValue('PendingProbe', 'update')
             win.arm_install_probe(settings)
@@ -984,6 +1071,56 @@ class PanelTests(unittest.TestCase):
             self.assertFalse(dialog.isVisible())
             advance(30000, 7)
             self.assertIsNone(win.update_available)
+
+    def test_beta_consent_persistence_and_late_results(self):
+        from PySide6.QtCore import QTimer
+        from PySide6.QtWidgets import QPushButton
+        from skins import read_preferences
+        from update_panel import Settings
+        w=self.win
+        dialog=w.settings_dialog=Settings(w)
+        dialog.present()
+        self.assertFalse(w.beta_updates)
+        self.assertEqual(dialog.beta.text(),'参加内测')
+        def decide(text):
+            def click():
+                prompt=self.app.activeModalWidget()
+                button=next((b for b in prompt.findChildren(QPushButton) if b.text()==text),None)
+                if button:
+                    QTest.mouseClick(button,Qt.LeftButton)
+                else:
+                    prompt.reject()
+            QTimer.singleShot(25,click)
+            QTest.mouseClick(dialog.beta,Qt.LeftButton)
+        with patch('update_panel.Thread') as thread:
+            decide('取消')
+            self.assertFalse(w.beta_updates)
+            thread.assert_not_called()
+            decide('确认加入')
+            self.assertTrue(w.beta_updates)
+            self.assertEqual(dialog.beta.text(),'已加入内测')
+            w.set_skin('forest')
+            self.assertTrue(read_preferences(w.preferences_path)['beta_updates'])
+            old_check=thread.call_args.kwargs['target']
+            w.set_language('en')
+            self.assertEqual(dialog.beta.text(),'Enrolled in beta')
+            decide('Leave beta')
+            self.assertFalse(w.beta_updates)
+            self.assertFalse(read_preferences(w.preferences_path).get('beta_updates'))
+            with patch('updates.check',return_value=dict(version=NEXT_MINOR+'-beta.1',channel='Beta')) as fetch:
+                old_check()
+                fetch.assert_called_once_with(beta=True)
+            self.assertIsNone(w.update_available)
+            self.assertTrue(dialog.checking)
+            with patch('updates.check',return_value=None) as fetch:
+                thread.call_args.kwargs['target']()
+                fetch.assert_called_once_with(beta=False)
+            self.assertFalse(dialog.working)
+            self.assertEqual(dialog.status.text(),'Up to date')
+            with patch('skins.write_json_atomic', side_effect=OSError('denied')):
+                decide('Join beta')
+                self.assertFalse(w.beta_updates)
+                self.assertIn('Could not save',dialog.status.text())
 
     def test_exit_during_background_check_discards_late_result(self):
         from update_panel import Settings
@@ -1101,15 +1238,15 @@ class PanelTests(unittest.TestCase):
             win.auto_probe.history.append(probe)
         self.click_region('model-probe')
         p = win._watch_dialog
-        for table in (p.auto_table,p.probe_records):
-            row = table.topLevelItem(0)
-            self.assertIn('对话-7(已过长)',row.text(1))
-            self.assertIn('aaaaaaaa',row.text(1))
-            self.assertIn('bbbbbbbb',table.topLevelItem(1).text(1))
-            self.assertEqual(table.topLevelItem(2).text(1),'#cccccccc')
-            self.assertEqual(row.text(8),'gpt-6.2-sol')
-            self.assertEqual(row.text(4),'gpt-6.2-astra')
-            self.assertLess(table.header().visualIndex(8), table.header().visualIndex(4))
+        table = p.probe_records
+        row = table.topLevelItem(0)
+        self.assertIn('对话-7(已过长)',row.text(1))
+        self.assertIn('aaaaaaaa',row.text(1))
+        self.assertIn('bbbbbbbb',table.topLevelItem(1).text(1))
+        self.assertEqual(table.topLevelItem(2).text(1),'#cccccccc')
+        self.assertEqual(row.text(8),'gpt-6.2-sol')
+        self.assertEqual(row.text(4),'gpt-6.2-astra')
+        self.assertLess(table.header().visualIndex(8), table.header().visualIndex(4))
         p.select_record(p.probe_records.topLevelItem(1),0)
         self.assertIn('bbbbbbbb',p.sample_origin.text())
         p.select_record(p.probe_records.topLevelItem(0),0)
@@ -1126,7 +1263,7 @@ class PanelTests(unittest.TestCase):
         self.assertTrue(p.bank_origin.isHidden())
         self.assertIsNone(p.task)
 
-    def test_manual_probe_belongs_to_starting_conversation_in_both_tables(self):
+    def test_manual_probe_belongs_to_starting_conversation_in_history(self):
         import time
         t = SessionTelemetry(Path('unused'), 'local')
         t.consume(dict(type='event_msg', payload=dict(type='task_started', turn_id='t')))
@@ -1139,7 +1276,7 @@ class PanelTests(unittest.TestCase):
             task = run.return_value
             task.manual = False
             task.start = time.monotonic()
-            task.effort = 'high'
+            task.effort = 'medium'
             task.proc.poll.return_value = 0
             task.read.return_value = dict(used=3, counts=[300]*3, bank=84, ranked=[(TARGET,.85), ("other", .14)],
                                           replacement_note='拒绝后换题 · 第2组 de→fr 成功')
@@ -1151,14 +1288,14 @@ class PanelTests(unittest.TestCase):
             self.assertEqual(self.win._probe_signal(), 'match')
             self.assertIn('85.0%', panel.probe_records.topLevelItem(0).toolTip(4))
             self.assertIn('第2组 de→fr 成功', panel.result_msg.text())
-            self.assertIn('第2组 de→fr 成功', panel.auto_table.topLevelItem(0).toolTip(4))
+            self.assertIn('第2组 de→fr 成功', panel.probe_records.topLevelItem(0).toolTip(4))
             panel.refresh()
-            for table in (panel.auto_table, panel.probe_records):
-                self.assertEqual(table.topLevelItemCount(), 1)
-                row = table.topLevelItem(0)
-                self.assertEqual(row.text(2), '手动三次')
-                self.assertEqual([row.text(i) for i in (5,6,7)], ['3/3','85.0%','一致 · 较为可信'])
-                self.assertTrue(table.topLevelItem(0).font(0).bold())
+            table = panel.probe_records
+            self.assertEqual(table.topLevelItemCount(), 1)
+            row = table.topLevelItem(0)
+            self.assertEqual(row.text(2), '手动三次')
+            self.assertEqual([row.text(i) for i in (5,6,7)], ['3/3','85.0%','一致 · 较为可信'])
+            self.assertTrue(table.topLevelItem(0).font(0).bold())
             task.manual = True
             task.target = TARGET
             panel.inputs[0].setPlainText('1 2 3 ' * 50)
@@ -1192,19 +1329,21 @@ class PanelTests(unittest.TestCase):
         self.assertEqual((state['signal'], state['last_at'], state['used']), ('idle', None, None))
         self.click_region('model-probe')
         panel = win._watch_dialog
-        for tab, table in ((panel.config_tab, panel.auto_table), (panel.probe_tab, panel.probe_records)):
+        for tab in (panel.config_tab, panel.probe_tab):
             QTest.mouseClick(tab, Qt.LeftButton)
+            table = panel.probe_records
+            self.assertEqual(table.isVisible(), tab is panel.probe_tab)
             row = table.topLevelItem(0)
             self.assertEqual(row.text(5), '旧版 1 组')
             self.assertFalse(row.font(0).bold())
-            self.assertNotIn('首行对应浮窗', panel.auto_status.text())
+            self.assertNotIn('首行对应浮窗', panel.auto_status.toolTip())
         fresh = Probe(turn, '手动三次', attempts=1, manual=True, finished_at=time.time()-90)
         fresh.ranked(dict(used=3, ranked=[(TARGET,.94), ('other',.06)]))
         win.auto_probe.history.append(fresh)
         panel.refresh()
         self.assertEqual(win._probe_signal(), 'match')
-        self.assertEqual(panel.auto_table.topLevelItem(0).text(5), '3/3')
-        self.assertEqual(panel.auto_table.topLevelItem(1).text(5), '旧版 1 组')
+        self.assertEqual(panel.probe_records.topLevelItem(0).text(5), '3/3')
+        self.assertEqual(panel.probe_records.topLevelItem(1).text(5), '旧版 1 组')
 
     def test_missing_log_preserves_only_confirmed_history_and_never_enables_sampling(self):
         import time
@@ -1239,7 +1378,7 @@ class PanelTests(unittest.TestCase):
         self.assertIn('本对话暂无抽检', panel.probe_status.text())
         self.assertFalse(panel.probe_records.topLevelItem(0).font(0).bold())
 
-    def test_both_tables_pin_hud_completion_across_threads_and_pending_jobs(self):
+    def test_history_and_summary_pin_hud_completion_across_threads_and_pending_jobs(self):
         import time
         from auto_probe import Probe, Turn, probe_time
         from PySide6.QtGui import QPainter
@@ -1273,8 +1412,10 @@ class PanelTests(unittest.TestCase):
                 win.grab()
             stamp = probe_time(expected.finished_at)
             self.assertIn('最近抽检 ' + stamp, drawn)
-            for tab, table in ((panel.config_tab, panel.auto_table), (panel.probe_tab, panel.probe_records)):
+            for tab in (panel.config_tab, panel.probe_tab):
                 QTest.mouseClick(tab, Qt.LeftButton)
+                table = panel.probe_records
+                self.assertIn(stamp, panel.auto_status.text())
                 self.assertEqual(table.topLevelItemCount(), 5)
                 self.assertEqual(table.topLevelItem(0).text(0), stamp)
                 self.assertEqual(table.topLevelItem(0).text(2), expected.reason)
@@ -1283,5 +1424,5 @@ class PanelTests(unittest.TestCase):
         win.thread = 'no-probes'
         panel.refresh()
         self.assertIsNone(win._latest_probe())
-        self.assertFalse(panel.auto_table.topLevelItem(0).font(0).bold())
-        self.assertIn('本对话暂无抽检', panel.auto_status.text())
+        self.assertFalse(panel.probe_records.topLevelItem(0).font(0).bold())
+        self.assertIn('本对话暂无抽检', panel.auto_status.toolTip())

@@ -97,6 +97,834 @@ class HUDInteractionTests(unittest.TestCase):
             w.draw()
             self.assertEqual(w.geometry(), geometry)
 
+    def test_all_themes_render_across_views_and_keep_speed_and_quota_targets(self):
+        from composer import ComposerStrip
+        from skins import SKINS
+        w = self.w
+        w._init_demo_data()
+        w.display_options['trend_color'] = '#9972ff'
+        for mode in ('expanded', 'compact', 'floating', 'auto'):
+            w.set_view_mode(mode)
+            w.panel_open = False
+            if mode == 'auto':
+                w.composer_strip = ComposerStrip.fit(dict(x=0,y=0,width=500,height=100,composer_slot=(20,60,460,88)))
+            reference = None
+            images = set()
+            for skin in SKINS:
+                w.set_skin(skin)
+                w._toast_until = 0
+                w.draw()
+                self.finish_animation()
+                image = w.grab().toImage()
+                self.assertFalse(image.isNull())
+                self.assertEqual(w.display_options['trend_color'], '#9972ff')
+                self.assertEqual(read_preferences(w.preferences_path)['skin'], skin)
+                if mode == 'expanded':
+                    targets = {k: rect for rect,k,_ in w._hit_regions if k in ('model-watch','rate-info','clock-0','quota-0','settings')}
+                    self.assertEqual(len(targets), 5)
+                    if reference is None:
+                        reference = targets
+                    expected = reference.copy()
+                    if skin=='industrial':
+                        expected['rate-info']=reference['rate-info'].adjusted(0,0,15,17)
+                        for key in ('clock-0','quota-0'):
+                            expected[key]=reference[key].translated(0,22)
+                    if skin=='cosmos':
+                        expected['clock-0'] = reference['clock-0'].translated(0,19)
+                        expected['quota-0'] = reference['quota-0'].adjusted(0,0,0,44)
+                    self.assertEqual(targets, expected)
+                if mode != 'auto' and skin != 'transparent':
+                    images.add(hash(bytes(image.constBits())))
+            if mode != 'auto':
+                self.assertEqual(len(images), 9)
+
+    def test_cosmos_display_options_are_independent_and_reduce_motion(self):
+        w = self.w
+        w._init_demo_data()
+        w.set_skin('cosmos')
+        w._toast_text = ''
+        w._toast_until = 0
+        self.finish_animation()
+        with patch('skin_scene.motion_allowed',return_value=True):
+            w.grab()
+            self.assertFalse(w._activity_timer.isActive())
+            w._apply_demo_state('running')
+            w.grab()
+            self.assertTrue(w._activity_timer.isActive())
+            self.assertFalse(w._scene.region.contains(w.rect().center()))
+            w.repaint()  # Flush the full draw queued by the change of state.
+            targets = list(w._hit_regions)
+            with patch.object(w,'_paint_expanded',wraps=w._paint_expanded) as paint:
+                w.repaint(w._scene.region)
+                paint.assert_not_called()
+            self.assertEqual(w._hit_regions,targets)
+            w.show_display_options()
+            d = w.display_dialog
+            QTest.mouseClick(d.tabs.button(1),Qt.LeftButton)
+            self.assertTrue(d.cosmos_motion.isVisible())
+            self.assertFalse(d.ocean_motion.isVisible())
+            self.assertTrue(d.constellation_buttons[True].isChecked())
+            QTest.mouseClick(d.constellation_buttons[False],Qt.LeftButton)
+            QTest.mouseClick(d.cosmos_motion,Qt.LeftButton)
+            w.grab()
+            self.assertFalse(w._activity_timer.isActive())
+            prefs=read_preferences(w.preferences_path)
+            self.assertEqual(prefs['skin'],'cosmos')
+            for key in ('cosmos_motion','constellation_digits'):
+                self.assertFalse(prefs['display'][key])
+            w.set_skin('ocean')
+            self.assertTrue(d.ocean_motion.isVisible())
+            self.assertTrue(d.ocean_motion.isChecked())
+            self.assertFalse(d.cosmos_motion.isVisible())
+            w.set_skin('cosmos')
+            QTest.mouseClick(d.cosmos_motion,Qt.LeftButton)
+            d.accept()
+        with patch('skin_scene.motion_allowed',return_value=False):
+            w.grab()
+            self.assertFalse(w._activity_timer.isActive())
+
+    def test_cosmos_meteor_crosses_sky_during_wait_tools_and_generation(self):
+        from random import Random
+        w = self.w
+        w.set_skin('cosmos')
+        w._init_demo_data()
+        w._apply_demo_state('running')
+        snap = w.hud_snapshot()
+        w._scene.rng=Random(23)
+        with patch.object(w,'hud_snapshot',return_value=snap), patch('skin_scene.motion_allowed',return_value=True):
+            w.draw()
+            self.finish_animation()
+            w._scene.next_meteor=None
+            with patch('skin_scene.time.monotonic',return_value=100):
+                w.grab()
+            self.assertIsNone(w._scene.flight)
+            self.assertTrue(106<=w._scene.next_meteor<=114)
+            gaps=[]
+            for first,tool in ((True,False),(False,True),(False,False)):
+                snap['turn'].update(first_wait=first,tool_active=tool,wait_text='1.2s')
+                snap['turn']['timing'].update(tool_names=['exec'] if tool else [],tool_count=int(tool),
+                                              tool_elapsed_ms=500 if tool else 0)
+                due=w._scene.next_meteor
+                with patch('skin_scene.time.monotonic',return_value=due):
+                    w.draw()
+                    w.grab()
+                flight=w._scene.flight
+                self.assertGreater(flight.band.width(),90)
+                gaps.append(w._scene.next_meteor-flight.end)
+                with patch('skin_scene.time.monotonic',return_value=due+flight.duration/2):
+                    w.grab()
+                    self.assertIs(w._scene.flight,flight)
+                with patch('skin_scene.time.monotonic',return_value=w._scene.next_meteor-.01):
+                    w.grab()
+                    self.assertIsNone(w._scene.flight)
+            self.assertTrue(all(6<=gap<=14 for gap in gaps))
+            self.assertEqual(len(set(gaps)),3)
+            w.display_options['cosmos_motion']=False
+            w.grab()
+            self.assertIsNone(w._scene.flight)
+            self.assertIsNone(w._scene.next_meteor)
+            self.assertFalse(w._activity_timer.isActive())
+
+    def test_idle_meteors_use_passive_refresh_and_reschedule_without_interrupting_flight(self):
+        from random import Random
+        w = self.w
+        w._init_demo_data()
+        w.set_skin('cosmos')
+        w._apply_demo_state('calibrated')
+        w._toast_text = ''
+        w._toast_until = 0
+        self.finish_animation()
+        scene = w._scene
+        scene.rng = Random(19)
+        scene.next_meteor = None
+        snap = w.hud_snapshot()
+        with patch.object(w, 'hud_snapshot', return_value=snap), patch('skin_scene.motion_allowed', return_value=True), \
+                patch('skin_scene.time.monotonic', return_value=100) as clock:
+            w.draw()
+            w.repaint()
+            due = scene.next_meteor
+            self.assertTrue(120 <= due <= 145)
+            self.assertFalse(w._activity_timer.isActive())
+            with patch.object(w, 'update', wraps=w.update) as update:
+                clock.return_value = due - 1
+                w._ui_draw()
+                update.assert_not_called()
+                clock.return_value = due
+                w._ui_draw()
+                update.assert_called()
+            w.repaint()
+            flight = scene.flight
+            self.assertIsNotNone(flight)
+            self.assertTrue(w._activity_timer.isActive())
+            self.assertTrue(20 <= scene.next_meteor-flight.end <= 45)
+            clock.return_value = due + .3
+            snap['turn']['active'] = True
+            w.draw()
+            w.grab()
+            self.assertIs(scene.flight, flight)
+            self.assertTrue(6 <= scene.next_meteor-flight.end <= 14)
+            clock.return_value = flight.end + .1
+            snap['turn']['active'] = False
+            w.draw()
+            w.grab()
+            self.assertIsNone(scene.flight)
+            self.assertTrue(20 <= scene.next_meteor-clock.return_value <= 45)
+            self.assertFalse(w._activity_timer.isActive())
+            snap['turn']['active'] = True
+            w.draw()
+            w.grab()
+            self.assertTrue(6 <= scene.next_meteor-clock.return_value <= 14)
+
+    def test_cosmos_idle_meteors_respect_motion_and_view(self):
+        w = self.w
+        w._init_demo_data()
+        w.set_skin('cosmos')
+        w._apply_demo_state('calibrated')
+        with patch('skin_scene.motion_allowed',return_value=True):
+            for view in ('expanded','compact','floating'):
+                w.set_view_mode(view)
+                w.panel_open = False
+                w.draw()
+                self.finish_animation()
+                w.grab()
+                self.assertEqual(w._scene.next_meteor is not None,view != 'floating')
+                self.assertFalse(w._activity_timer.isActive())
+            w.set_view_mode('expanded')
+            self.finish_animation()
+            w.display_options['cosmos_motion'] = False
+            w.grab()
+            self.assertIsNone(w._scene.next_meteor)
+        with patch('skin_scene.motion_allowed',return_value=False):
+            w.display_options['cosmos_motion'] = True
+            w.grab()
+            self.assertIsNone(w._scene.next_meteor)
+            self.assertFalse(w._activity_timer.isActive())
+
+    def test_cosmos_comet_has_no_sample_dots_and_preserves_gaps(self):
+        from PySide6.QtGui import QColor
+        from PySide6.QtCore import QRectF
+        from skin_cosmos import comet_plot
+        from skins import hud_theme
+        t = hud_theme('cosmos')
+        def plot(groups, hover=False, selected=1):
+            image = QImage(160, 50, QImage.Format_RGB32)
+            image.fill(QColor(t['tile']))
+            with QPainter(image) as p:
+                p.setRenderHint(QPainter.Antialiasing)
+                runs = [[(i, QPointF(10+35*i,15)) for i in group] for group in groups]
+                comet_plot(p,runs,QRectF(10,5,140,40),t['green'],t,selected,hover,4)
+            return image
+        full = plot([[0,1,2,3,4]])
+        # The history now fades from left to right. Extra turns must not leave dots.
+        sparse = plot([[0,2,3,4]])
+        self.assertEqual(full.copy(42,6,6,17),sparse.copy(42,6,6,17))
+        self.assertLess(full.pixelColor(25,15).green(),full.pixelColor(60,15).green())
+        self.assertNotEqual(full,plot([[0,1,2,3,4]],True))
+        # The soft wake adds light outside the stroke, even during a flat run.
+        self.assertGreater(full.pixelColor(132, 13).green(), full.pixelColor(45, 13).green()+10)
+        on_head = plot([[0,1,2,3,4]],True,4)
+        self.assertEqual(full.pixelColor(121,11),on_head.pixelColor(121,11))
+        gap = plot([[0,1],[3,4]])
+        self.assertEqual(gap.pixelColor(80,15),QColor(t['tile']))
+        self.assertNotEqual(gap.pixelColor(150,15),QColor(t['tile']))
+        self.assertNotEqual(plot([[1]]).pixelColor(45,15),QColor(t['tile']))
+
+        # 末尾中断一轮或多轮，星头与亮尾都停在最后一段有效曲线上。
+        empty = plot([])
+        for last in (3, 2):
+            interrupted = plot([list(range(last + 1))])
+            x = 10 + 35 * last
+            self.assertEqual(interrupted.pixelColor(x, 15), full.pixelColor(150, 15))
+            self.assertGreater(interrupted.pixelColor(x - 18, 13).green(), empty.pixelColor(x - 18, 13).green() + 10)
+            self.assertEqual(interrupted.pixelColor(x + 35, 15), empty.pixelColor(x + 35, 15))
+
+        # 缺口之后只有一个有效点时仅显示星头，不跨过空白补线。
+        resumed = plot([[0, 1], [3]])
+        self.assertEqual(resumed.pixelColor(115, 15), full.pixelColor(150, 15))
+        self.assertEqual(resumed.pixelColor(80, 15), empty.pixelColor(80, 15))
+
+    def test_cosmos_atlas_uses_real_usage_and_stable_engraving(self):
+        import skin_cosmos as cosmos
+        w = self.w
+        w._init_demo_data()
+        w.set_skin('cosmos')
+        w._toast_text = ''
+        w._toast_until = 0
+        self.finish_animation()
+        snap = w.hud_snapshot()
+        snap['context_mix'] = None
+        with patch.object(w,'hud_snapshot',return_value=snap), patch('skin_scene.motion_allowed',return_value=False):
+            for used in (0, 1, 9499, 9500, 9700, 10000):
+                with self.subTest(used=used):
+                    snap['context_window'].update(used=used, limit=10000, free=10000-used, percent=used/100)
+                    w.draw()
+                    with patch.object(cosmos,'eclipse',wraps=cosmos.eclipse) as corona:
+                        w.grab()
+                        self.assertEqual(corona.called,used>=9500)
+                    bars = {key:rect for rect,key,_ in w._hit_regions if key.startswith('context-bar-')}
+                    width = sum(rect.width() for rect in bars.values())
+                    filled = bars['context-bar-used'].width() if used else 0
+                    self.assertAlmostEqual(filled/width,used/10000)
+                    self.assertFalse(w._activity_timer.isActive())
+        first = cosmos.atlas_band(112.5,13.5,'#347f79',0).toImage()
+        cosmos.atlas_band.cache_clear()
+        self.assertEqual(first,cosmos.atlas_band(112.5,13.5,'#347f79',0).toImage())
+
+    def test_cosmos_dials_hits_spectrum_and_lunar_prices(self):
+        w=self.w
+        w._init_demo_data()
+        w.cost.update(turn='$10.67',session='$1,755.37')
+        w.performance['context_window'].update(used=250648,free=7752,percent=97)
+        for lang in ('zh','en'):
+            w.set_language(lang)
+            w.set_skin('ocean')
+            w.draw()
+            self.finish_animation()
+            w.grab()
+            baseline = w.logical_height
+            bars = {k:rect.width() for rect,k,_ in w._hit_regions if k.startswith('context-bar-')}
+            self.assertIn('context-bar-free',bars)
+            w.set_skin('cosmos')
+            w.draw()
+            self.finish_animation()
+            w.grab()
+            self.assertEqual(w.logical_height,baseline+70+19)  # Two taller star charts and a separate price heading.
+            self.assertEqual(bars,{k:rect.width() for rect,k,_ in w._hit_regions if k.startswith('context-bar-')})
+            rects = {key:rect for rect,key,_ in w._hit_regions}
+            self.assertEqual(rects['clock-1'].y()-rects['clock-0'].y(),82)
+            self.assertLess(rects['quota-0'].bottom(),rects['quota-1'].top())
+            self.assertEqual(rects['cost-turn'].top(),rects['anttrail'].top()+19)
+            self.assertEqual(rects['cost-turn'].top(),rects['cost-session'].top())
+            self.assertEqual(rects['cost-session'].height(),22)
+            self.assertLess(rects['cost-turn'].right(),rects['cost-session'].left())
+            self.assertLess(rects['cost-session'].right(),rects['anttrail'].left())
+            for key in ('clock-0','quota-0','clock-1','quota-1','cost-turn','cost-session','anttrail'):
+                self.assertEqual(w._hit_test(rects[key].center())[0],key)
+            w.display_options['full']=['quota']
+            w.draw()
+            self.finish_animation()
+            w.grab()
+            self.assertNotIn('quota-1',{k for _,k,_ in w._hit_regions})
+            w.display_options['full']=[]
+
+    def test_ocean_controls_persist_and_keep_other_themes_unchanged(self):
+        w = self.w
+        w._init_demo_data()
+        w.set_skin('ocean')
+        w.show_display_options()
+        dlg = w.display_dialog
+        QTest.mouseClick(dlg.tabs.button(1),Qt.LeftButton)
+        self.assertTrue(dlg.ocean_motion.isVisible())
+        self.assertTrue(dlg.sealife_buttons[True].isChecked())
+        QTest.mouseClick(dlg.sealife_buttons[False],Qt.LeftButton)
+        QTest.mouseClick(dlg.ocean_motion,Qt.LeftButton)
+        prefs = read_preferences(w.preferences_path)
+        self.assertFalse(prefs['display']['sealife_digits'])
+        self.assertFalse(prefs['display']['ocean_motion'])
+        w.set_skin('obsidian')
+        self.assertFalse(dlg.ocean_motion.isVisible())
+        w.set_skin('ocean')
+        self.assertFalse(dlg.ocean_motion.isChecked())
+        self.assertTrue(dlg.sealife_buttons[False].isChecked())
+        dlg.accept()
+
+    def test_animation_bounds_follow_widget_scale_independently_of_display_dpi(self):
+        from PySide6.QtGui import QPaintEvent
+        w = self.w
+        w._init_demo_data()
+        w._apply_demo_state('running')
+        w.set_view_mode('expanded')
+        with patch('skin_scene.motion_allowed', return_value=True):
+            for skin in ('ocean', 'cosmos', 'forest', 'industrial'):
+                w.set_skin(skin)
+                for scale in (1, 1.25):
+                    w.set_scale(scale)
+                    self.finish_animation()
+                    for dpr in (1, 1.5, 2):
+                        with self.subTest(skin=skin, scale=scale, dpr=dpr):
+                            image = QImage(w.size() * dpr, QImage.Format_ARGB32_Premultiplied)
+                            image.setDevicePixelRatio(dpr)
+                            with QPainter(image) as painter:
+                                w._paint_frame(painter, QPaintEvent(w.rect()))
+                            scene = w._scene
+                            self.assertAlmostEqual(scene.layer.devicePixelRatio(), dpr * w.render_scale)
+                            self.assertFalse(scene.region.isEmpty())
+                            self.assertTrue(w.rect().contains(scene.region.boundingRect()))
+                            if dpr == 1:
+                                expected = scene.region
+                            else:
+                                self.assertEqual(scene.region, expected)
+
+    def test_fresh_ocean_wait_tool_and_running_keep_overlays_local(self):
+        w = self.w
+        self.assertEqual(w.skin, 'ocean')
+        w._init_demo_data()
+        w._apply_demo_state('running')
+        w._toast_text = ''
+        w._toast_until = 0
+        snap = w.hud_snapshot()
+        with patch('skin_scene.motion_allowed',return_value=True), patch.object(w,'hud_snapshot',return_value=snap):
+            for mode in ('expanded','compact','floating'):
+                w.set_view_mode(mode)
+                w.panel_open = False
+                for first, tool in ((True,False), (False,True), (False,False)):
+                    snap['turn'].update(first_wait=first,tool_active=tool,wait_text='1.7s',output_state=None)
+                    snap['turn']['timing'].update(tool_names=['exec'] if tool else [],tool_count=int(tool),
+                                                  tool_elapsed_ms=500 if tool else 0)
+                    w.draw()
+                    self.finish_animation()
+                    w.grab()
+                    self.assertTrue(w._activity_timer.isActive(), (mode,first,tool))
+                    regions = list(w._hit_regions)
+                    with patch.object(w, '_paint_expanded', wraps=w._paint_expanded) as full:
+                        w.repaint(w._scene.region)
+                        full.assert_not_called()
+                    self.assertEqual(w._hit_regions, regions)
+            w.display_options['ocean_motion'] = False
+            w.grab()
+            self.assertFalse(w._activity_timer.isActive())
+
+    def test_ocean_lamp_is_on_the_result_side_and_retains_status_colors(self):
+        from skin_ocean import angler
+        w = self.w
+        theme = w._active_theme()
+        def lamp(signal):
+            image=QImage(40,40,QImage.Format_ARGB32)
+            image.fill(Qt.transparent)
+            with QPainter(image) as p:
+                angler(p,QPointF(20,20),signal,w._lamp_color(signal,theme))
+            self.assertGreater(image.pixelColor(28,11).alpha(),0)
+            self.assertEqual(image.pixelColor(11,11).alpha(),0)
+            return image.pixelColor(30,12)
+        green,red,yellow = lamp('match'),lamp('mismatch'),lamp('uncertain')
+        self.assertGreater(green.green(),green.red())
+        self.assertGreater(red.red(),red.green())
+        self.assertGreater(min(yellow.red(),yellow.green()),yellow.blue())
+        self.assertGreater(lamp('idle').blue(),220)
+
+    def test_ocean_animation_is_local_and_respects_motion_and_quota_reset(self):
+        w = self.w
+        w._init_demo_data()
+        w.set_skin('ocean')
+        w._toast_text = ''
+        w._toast_until = 0
+        self.finish_animation()
+        with patch('skin_scene.motion_allowed', return_value=True):
+            w._apply_demo_state('calibrated')
+            w.grab()
+            self.assertFalse(w._activity_timer.isActive())
+            w._apply_demo_state('running')
+            w.grab()
+            self.assertTrue(w._activity_timer.isActive())
+            self.assertFalse(w._scene.region.contains(w.rect().center()))
+            before = list(w._hit_regions)
+            with patch.object(w,'update') as update:
+                w._on_activity_tick()
+                update.assert_called_once_with(w._scene.region)
+            self.assertEqual(before,w._hit_regions)
+            w._apply_demo_state('low_quota')
+            w.grab()
+            w.windows[0]['remaining_percent'] = 100
+            w.draw()
+            w.grab()
+            start = w._scene.reset_at[300]
+            self.assertTrue(w._activity_timer.isActive())
+            w.grab()
+            self.assertEqual(w._scene.reset_at[300],start)
+            w.display_options['ocean_motion'] = False
+            w._apply_demo_state('running')
+            w.grab()
+            self.assertFalse(w._activity_timer.isActive())
+        w.display_options['ocean_motion'] = True
+        with patch('skin_scene.motion_allowed', return_value=False):
+            w.grab()
+            self.assertFalse(w._activity_timer.isActive())
+        w.set_skin('obsidian')
+        self.assertIsNone(w._scene)
+
+    def test_tide_and_quota_are_independent_and_refill_once(self):
+        w = self.w
+        w._init_demo_data()
+        w.set_skin('ocean')
+        w._toast_text = ''
+        w._toast_until = 0
+        now = time.time()
+        with patch('skin_scene.motion_allowed',return_value=True):
+            w.windows = [dict(window_minutes=300,remaining_percent=23,resets_at=now+3600)]
+            w.draw()
+            self.finish_animation()
+            w.grab()
+            tide = next(tip for _,k,tip in w._hit_regions if k=='clock-0')
+            self.assertIn('潮汐环每格 1 小时',tide)
+            self.assertAlmostEqual(w._paint_snapshot['quotas'][0]['time_left_percent'],20,delta=.2)
+            w.windows[0]['remaining_percent']=96
+            w.draw()
+            w.grab()
+            self.assertNotIn(300,w._scene.reset_at)
+            w.windows[0].update(remaining_percent=99,resets_at=now+5*3600)
+            w.draw()
+            w.grab()
+            stamp = w._scene.reset_at[300]
+            w.grab()
+            self.assertEqual(stamp,w._scene.reset_at[300])
+            w._scene.reset_at[300] = time.monotonic()-1
+            w.grab()
+            self.assertFalse(w._activity_timer.isActive())
+            w.windows[0].update(remaining_percent=None,resets_at=None,pending=True)
+            w.draw()
+            self.assertFalse(w.grab().isNull())
+            self.assertIsNone(w._paint_snapshot['quotas'][0]['time_left_percent'])
+
+    def test_aquarium_preserves_context_hits_and_accurate_readings(self):
+        w = self.w
+        w._init_demo_data()
+        expected = None
+        for theme in ('obsidian','ocean'):
+            w.set_skin(theme)
+            w.context_open=True
+            w.draw()
+            self.finish_animation()
+            w.grab()
+            hits={key:(rect.width(),tip) for rect,key,tip in w._hit_regions if key.startswith('context-bar-')}
+            self.assertIn('context-bar-free',hits)
+            if expected is not None:
+                self.assertEqual(expected,hits)
+            expected=hits
+
+    def test_featured_themes_and_progress_in_both_languages(self):
+        from skins import SKINS
+        w=self.w
+        self.assertEqual(list(SKINS)[:4],['ocean','cosmos','forest','industrial'])
+        self.assertEqual(w.skin,'ocean')
+        for expected in ('cosmos','forest','industrial','obsidian'):
+            w.cycle_skin()
+            self.assertEqual(w.skin,expected)
+        w.show_settings()
+        box=w.settings_dialog.theme
+        for lang, suffix in (('zh',' · 打磨中'),('en',' · WIP')):
+            w.set_language(lang)
+            for key in SKINS:
+                i=box.findData(key)
+                name=box.itemText(i)
+                self.assertEqual(name.endswith(suffix),key not in ('ocean','forest','cosmos','industrial','transparent'),name)
+                self.assertTrue(box.model().item(i).isEnabled())
+        w.settings_dialog.hide()
+
+    def test_steam_wait_drums_follow_first_rate_in_all_views(self):
+        import skin_industrial as steam
+        from composer import ComposerStrip
+        w=self.w
+        w._init_demo_data()
+        w.set_skin('industrial')
+        w._apply_demo_state('running')
+        snap=w.hud_snapshot()
+        snap['turn'].update(first_wait=True,wait_text='1.7s',dragon='think',tool_active=False,output_state='')
+        snap['composer']=('1.7s','',False)
+        with patch('skin_scene.motion_allowed',return_value=True), patch.object(w,'hud_snapshot',return_value=snap):
+            for mode in ('expanded','compact','floating','auto'):
+                w.set_view_mode(mode)
+                w.panel_open=False
+                if mode=='auto':
+                    w.composer_strip=ComposerStrip.fit(dict(x=0,y=0,width=500,height=100,composer_slot=(20,60,174,88)))
+                w.draw()
+                self.finish_animation()
+                with patch.object(w,'_paint_dragon') as dragon, patch.object(steam,'waiting',wraps=steam.waiting) as drums:
+                    w.grab()
+                    dragon.assert_not_called()
+                    self.assertTrue(drums.called,mode)
+                    box=drums.call_args.args[1]
+                    with patch.object(steam,'draw_drum',wraps=steam.draw_drum) as roll:
+                        frame=QImage(360,650,QImage.Format_ARGB32)
+                        with QPainter(frame) as painter:
+                            steam.waiting(painter,box,1.2)
+                            steam.waiting(painter,box,1.3)
+                        self.assertEqual(roll.call_count,6)
+                        for a,b in zip(roll.call_args_list[:3],roll.call_args_list[3:]):
+                            self.assertEqual(a.args[1],b.args[1])
+                            self.assertNotEqual(a.args[4],b.args[4])
+                    self.assertTrue(w._activity_timer.isActive(),mode)
+                    self.assertEqual(w._activity_timer.interval(),66)
+                    w.display_options['steam_motion']=False
+                    w.grab()
+                    self.assertIsNone(drums.call_args.args[-1])
+                    self.assertFalse(w._activity_timer.isActive(),mode)
+                    w.display_options['steam_motion']=True
+            w.composer_strip=None
+            w.set_view_mode('expanded')
+            self.finish_animation()
+            with patch.object(steam,'waiting') as drums:
+                snap['turn'].update(first_wait=False,dragon='',speed_value='--',speed_numeric=None)
+                snap['header']['status_code']='waiting'
+                w.grab()
+                self.assertTrue(drums.called)
+                drums.reset_mock()
+                snap['turn'].update(speed_value='42.2',speed_numeric=42.2)
+                snap['header']['status_code']='running'
+                w.grab()
+                drums.assert_not_called()
+                self.assertEqual(w._scene.drums.text,'42.2')
+
+    def test_steam_rolling_counters_and_motion_controls(self):
+        from skin_industrial import ROLL_SECONDS
+        w=self.w
+        w._init_demo_data()
+        w.set_skin('industrial')
+        w._toast_text=''
+        w._toast_until=0
+        self.finish_animation()
+        snap=w.hud_snapshot()
+        snap['turn'].update(speed_value='42.2',active=False)
+        snap['quotas'][1]['clock_text']='6d20h'
+        w._scene.clocks.clear()  # Establish a fresh initial reading for this fixture.
+        with patch('skin_scene.motion_allowed',return_value=True), patch.object(w,'hud_snapshot',return_value=snap):
+            w.draw()
+            w.grab()
+            self.assertFalse(w._activity_timer.isActive())
+            snap['turn']['speed_value']='42.3'
+            snap['turn']['timing']['elapsed_ms']=18500
+            snap['quotas'][1]['clock_text']='6d19h'
+            snap['session'].update(cache_hit_text='81.2%',cache_hit_percent=81.2)
+            w.draw()
+            w.grab()
+            self.assertEqual(set(w._scene.drums.slots),{-1})
+            self.assertEqual({s.direction for s in w._scene.clocks[10080][2].values()},{-1})
+            self.assertEqual(set(w._scene.clocks[10080][2]),{('h',0),('h',1)})
+            self.assertTrue(w._scene.clocks['cache'][2])
+            self.assertTrue(w._scene.clocks['time0'][2])
+            self.assertTrue(w._activity_timer.isActive())
+            self.assertEqual(w._activity_timer.interval(),16)
+            w.repaint()
+            with patch.object(w,'_paint_expanded',wraps=w._paint_expanded) as full:
+                w.repaint(w._scene.region)
+                full.assert_not_called()
+            QTest.qWait(round(ROLL_SECONDS*1000)+150)
+            self.assertFalse(w._activity_timer.isActive())
+            w.show_display_options()
+            d=w.display_dialog
+            QTest.mouseClick(d.tabs.button(1),Qt.LeftButton)
+            self.assertTrue(d.steam_motion.isVisible())
+            self.assertTrue(d.drum_motion.isChecked())
+            QTest.mouseClick(d.drum_motion,Qt.LeftButton)
+            snap['turn']['speed_value']='76.2'
+            w.draw()
+            w.grab()
+            self.assertFalse(w._activity_timer.isActive())
+            self.assertFalse(w._scene.drums.slots)
+            QTest.mouseClick(d.steam_motion,Qt.LeftButton)
+            self.assertFalse(d.drum_motion.isEnabled())
+            self.assertFalse(read_preferences(w.preferences_path)['display']['drum_motion'])
+            self.assertFalse(read_preferences(w.preferences_path)['display']['steam_motion'])
+            d.accept()
+        w.display_options.update(steam_motion=True,drum_motion=True)
+        with patch('skin_scene.motion_allowed',return_value=False):
+            w._apply_demo_state('running')
+            w.grab()
+            self.assertFalse(w._activity_timer.isActive())
+
+    def test_steam_raised_labels_have_bold_faces_and_lit_upper_edges(self):
+        from PySide6.QtGui import QColor,QFont
+        from skin_industrial import stamped_label
+        face=QFont("Segoe UI")
+        face.setPixelSize(14)
+        from skin_industrial import StampedPainter
+        sample=QImage(70,24,QImage.Format_ARGB32)
+        with StampedPainter(sample) as painter:
+            painter.setFont(face)
+            self.assertTrue(painter.font().bold())
+            self.assertFalse(face.bold())
+            face=painter.font()
+        mark=stamped_label('COST',face,QColor('#121416').rgba(),70,24,Qt.AlignCenter,3).toImage()
+        pixels=[mark.pixelColor(x,y) for x in range(mark.width()) for y in range(mark.height())]
+        self.assertTrue(any(150<c.alpha()<235 and c.lightness()<64 for c in pixels))
+        mid=mark.width()//2
+        bar=stamped_label('I',face,QColor('#121416').rgba(),70,24,Qt.AlignCenter,3).toImage()
+        stroke=[bar.pixelColor(mid,y) for y in range(bar.height()) if bar.pixelColor(mid,y).alpha()>100]
+        self.assertGreater(stroke[0].lightness(),stroke[-1].lightness()+100)
+        self.assertTrue(any(c.alpha()>120 and c.lightness()>195 for c in pixels))
+        self.assertTrue(any(c.alpha()>235 and c.lightness()<64 for c in pixels))
+
+    def test_steam_boil_respects_fill_and_motion(self):
+        from PySide6.QtGui import QColor
+        from PySide6.QtCore import QRectF
+        from skin_industrial import boil
+        def sample(now):
+            img=QImage(150,20,QImage.Format_RGB32)
+            img.fill(QColor('black'))
+            with QPainter(img) as p:
+                boil(p,QRectF(5,2,85,12),now)
+            return img
+        self.assertNotEqual(sample(.2),sample(.8))
+        self.assertEqual(sample(None),sample(None))
+        self.assertEqual(sample(.2).copy(90,0,60,20),sample(None).copy(90,0,60,20))
+
+    def test_steam_lamp_and_sight_glass_share_data_and_hit_geometry(self):
+        from skin_industrial import lamp,steel_texture
+        from skins import hud_theme
+        for name in ('steam-steel.jpg','steam-plates.jpg','steam-nameplate.jpg'):
+            self.assertFalse(steel_texture(name).isNull())
+        w=self.w
+        w._init_demo_data()
+        w.set_skin('industrial')
+        w.draw()
+        self.finish_animation()
+        snap=w._paint_snapshot
+        snap['context_window'].update(used=9600,free=400,limit=10000,percent=96)
+        snap['context_mix']=dict(counts=dict(messages=8100,tools=1300,system=200),overflow=False)
+        w.grab()
+        bars=[r.width() for r,a,_ in w._hit_regions if a.startswith('context-bar-')]
+        self.assertEqual(len(bars),4)
+        for actual,expected in zip(bars,[.81,.13,.02,.04]):
+            self.assertAlmostEqual(actual/sum(bars),expected)
+        t=hud_theme('industrial')
+        states=set()
+        for state in ('idle','match','likely_match','uncertain','likely_mismatch','mismatch'):
+            image=QImage(48,48,QImage.Format_RGB32)
+            image.fill(0)
+            with QPainter(image) as painter:
+                lamp(painter,QPointF(24,24),state,w._lamp_color(state,t))
+            states.add(bytes(image.constBits()))
+        self.assertEqual(len(states),6)
+
+    def test_forest_options_and_local_animation(self):
+        w=self.w
+        w._init_demo_data()
+        w.display_options.update(margin_motion=False)
+        w.set_skin('forest')
+        w._toast_text=''
+        w._toast_until=0
+        self.finish_animation()
+        with patch('skin_scene.motion_allowed',return_value=True):
+            w._apply_demo_state('running')
+            w.grab()
+            self.assertFalse(w._activity_timer.isActive())
+            w.show_display_options()
+            d=w.display_dialog
+            QTest.mouseClick(d.tabs.button(1),Qt.LeftButton)
+            self.assertTrue(d.forest_motion.isVisible())
+            self.assertFalse(d.forest_motion.isChecked())
+            QTest.mouseClick(d.forest_motion,Qt.LeftButton)
+            w.grab()
+            self.assertTrue(w._activity_timer.isActive())
+            self.assertTrue(w._scene.moving)
+            self.assertFalse(w._scene.region.contains(QPoint(80,80)))
+            w.repaint()
+            hits=list(w._hit_regions)
+            with patch.object(w,'_paint_expanded',wraps=w._paint_expanded) as full:
+                w.repaint(w._scene.region)
+                full.assert_not_called()
+            self.assertEqual(hits,w._hit_regions)
+            QTest.mouseClick(d.forest_buttons[False],Qt.LeftButton)
+            prefs=read_preferences(w.preferences_path)['display']
+            self.assertTrue(prefs['forest_motion'])
+            self.assertFalse(prefs['forest_digits'])
+            self.assertFalse(prefs['margin_motion'])
+            w.set_skin('ocean')
+            self.assertFalse(d.forest_motion.isVisible())
+            w.set_skin('forest')
+            d.accept()
+            w._apply_demo_state('calibrated')
+            w.grab()
+            self.assertFalse(w._activity_timer.isActive())
+            w.windows[0]['remaining_percent']=100
+            w.draw()
+            w.grab()
+            self.assertTrue(w._activity_timer.isActive())
+            self.assertIn(300,w._scene.reset_at)
+            w._scene.reset_at[300]=time.monotonic()-1
+            w.grab()
+            self.assertFalse(w._activity_timer.isActive())
+        with patch('skin_scene.motion_allowed',return_value=False):
+            w._apply_demo_state('running')
+            w.grab()
+            self.assertFalse(w._activity_timer.isActive())
+
+    def test_forest_pill_keeps_pixel_digits_with_all_fields(self):
+        w=self.w
+        w._init_demo_data()
+        w.set_skin('forest')
+        w.set_view_mode('floating')
+        w.panel_open=False
+        w.draw()
+        self.finish_animation()
+        with patch.object(w,'_draw_pixel_number',wraps=w._draw_pixel_number) as digits:
+            w.grab()
+            self.assertTrue(digits.called)
+            self.assertEqual(digits.call_args.args[3],'42.2')
+
+    def test_forest_character_states_and_number_alignment(self):
+        from PySide6.QtCore import QRectF
+        from skins import hud_theme
+        import skin_forest as forest
+        w=self.w
+        t=hud_theme('forest')
+        def painted(draw):
+            im=QImage(48,44,QImage.Format_RGB32)
+            im.fill(0)
+            with QPainter(im) as p:
+                draw(p)
+            return bytes(im.constBits())
+        lamps=set()
+        for state in ('idle','match','likely_match','uncertain','mismatch','likely_mismatch'):
+            color=w._lamp_color(state,t)
+            lamps.add(painted(lambda p:forest.mushroom(p,QPointF(24,22),state,color)))
+        self.assertEqual(len(lamps),6)
+        poses=set()
+        for band in ('abundant','surplus','normal','critical','severe'):
+            poses.add(painted(lambda p:forest.squirrel(p,24,22,band)))
+        self.assertEqual(len(poses),5)
+        for size in ((111,39),(77,28)):
+            anchors=[]
+            for value in ('9.9','10.0','100.0'):
+                left,step,pitch=forest.number_geometry(value,QRectF(0,0,*size))
+                self.assertGreaterEqual(left,-.001)
+                anchors.append(round(left+len(value.split('.')[0])*step,2))
+            self.assertEqual(len(set(anchors)),1)
+        self.assertEqual(len({tuple(forest.art.DIGITS[str(i)]) for i in range(10)}),10)
+
+    def test_grouped_theme_picker_and_native_inline_type(self):
+        from skins import SKINS, SKIN_GROUPS
+        from composer import ComposerStrip
+        w = self.w
+        w.show_settings()
+        box = w.settings_dialog.theme
+        for lang in ('zh','en'):
+            w.set_language(lang)
+            self.assertEqual([box.itemData(i) for i in range(box.count()) if box.itemData(i)], list(SKINS))
+            self.assertEqual([box.itemText(i) for i in range(box.count()) if not box.model().item(i).isEnabled()],
+                             [w.ui(group) for group, _ in SKIN_GROUPS])
+        w.settings_dialog.hide()
+        w.composer_strip = ComposerStrip.fit(dict(x=0,y=0,width=500,height=100,composer_slot=(20,60,460,88)))
+        fonts = []
+        class Recorder(QPainter):
+            def drawText(self, *args):
+                if '42.2' in str(args[-1]):
+                    fonts.append((self.font().family(), self.font().weight()))
+                return super().drawText(*args)
+        for skin in SKINS:
+            w.set_skin(skin)
+            image = QImage(*w.composer_strip.size, QImage.Format_RGB32)
+            with Recorder(image) as painter:
+                w._paint_composer_strip(painter, *w.composer_strip.size,
+                                        dict(composer=('42.2 tok/s','',False),lowest_quota=None))
+        from PySide6.QtGui import QFont
+        self.assertEqual(fonts, [('Segoe UI', QFont.Normal)] * len(SKINS))
+
+    def test_grouped_theme_menu_changes_skin_in_both_languages(self):
+        w = self.w
+        for language, title, name, key in [('zh','外观主题','霓虹战术 · 打磨中','cyber'), ('en','Theme','Steam Age','industrial')]:
+            w.set_language(language)
+            def pick():
+                menu = self.app.activePopupWidget()
+                sub = next((a.menu() for a in menu.actions() if a.text()==title),None)
+                if sub:
+                    choice = next((a for a in sub.actions() if a.text()==name), None)
+                    if choice:
+                        choice.trigger()
+                menu.close()
+            QTimer.singleShot(0, pick)
+            w._show_context_menu(w.geometry().center())
+            self.assertEqual(w.skin, key)
+
     def test_hover_tracks_completed_rounds_and_clears_at_other_controls(self):
         w = self.w
         snap = w.hud_snapshot()
@@ -110,6 +938,32 @@ class HUDInteractionTests(unittest.TestCase):
                 self.mouse(QEvent.MouseMove, self.hit(action))
                 self.assertEqual(w._hover_target, action)
                 self.assertFalse(w.grab().isNull())
+
+    def test_trend_effect_follows_last_valid_point_across_interruptions(self):
+        from PySide6.QtCore import QRectF
+        from skins import SKINS
+        w = self.w
+
+        def render(rates):
+            samples = [dict(valid=rate is not None, rate=rate) for rate in rates]
+            image = QImage(320, 84, QImage.Format_ARGB32_Premultiplied)
+            image.fill(Qt.transparent)
+            w._hit_regions.clear()
+            with QPainter(image) as p:
+                p.setRenderHint(QPainter.Antialiasing)
+                w._paint_trend(p, QRectF(image.rect()), samples, w._active_theme(), show_latest=True)
+            return image
+
+        for skin in SKINS:
+            with self.subTest(skin=skin):
+                w.set_skin(skin)
+                w._hover_target = None
+                interrupted = render([0, 54, 26, None, None])
+                self.assertIn('记录不完整', w._hit_regions[-1][2])
+                resumed = render([0, 54, 26, None, 32])
+                # 保持首段和纵轴范围相同，避开网格线。恢复后第三轮应卸下末点特效。
+                self.assertNotEqual(interrupted.copy(146, 44, 26, 14), resumed.copy(146, 44, 26, 14))
+                self.assertIn('32.0 tok/s', w._hit_regions[-1][2])
 
     def test_ten_speed_points_without_average_column(self):
         w = self.w
@@ -125,8 +979,16 @@ class HUDInteractionTests(unittest.TestCase):
                 return super().drawText(*args)
         with patch.object(w, 'hud_snapshot', return_value=snap):
             self.expand()
+            with patch('hud_qt.QPainter', Recorder):
+                w.grab()
+            self.assertIn('近 10 轮', drawn)
+            self.assertIn('峰值 39.0', drawn)
             for i in range(10):
                 self.mouse(QEvent.MouseMove, self.hit(f'trend-{i}'))
+                tip = next(tip for _, action, tip in w._hit_regions if action == f'trend-{i}')
+                self.assertIn(f'#{10+i}', tip)
+                self.assertIn(f'{30+i}.0 tok/s', tip)
+                self.assertIn('输出', tip)
                 drawn.clear()
                 with patch('hud_qt.QPainter', Recorder):
                     w.grab()
@@ -217,6 +1079,7 @@ class HUDInteractionTests(unittest.TestCase):
         self.finish_animation()
         w.show_display_options()
         dialog=w.display_dialog
+        QTest.mouseClick(dialog.tabs.button(1), Qt.LeftButton)
         def contains(hex_color):
             rect=w._expanded_parts(w._paint_snapshot)[0].trend
             image=w.grab().toImage()
@@ -224,12 +1087,13 @@ class HUDInteractionTests(unittest.TestCase):
             return any(image.pixelColor(x,y).name()==hex_color
                        for y in range(int(rect.top*scale),int(rect.bottom*scale))
                        for x in range(image.width()))
-        self.assertTrue(contains('#26bd76'))
-        self.assertTrue(dialog.swatches['#26bd76'].isChecked())
-        QTest.mouseClick(dialog.swatches['#399cff'],Qt.LeftButton)
+        self.assertTrue(contains('#6ef087'))
+        self.assertNotIn('trend_color', w.display_options)
+        self.assertEqual(dialog.color_buttons['trend_color'].toolTip(), w._active_theme()['green'].upper())
+        self.choose_swatch(dialog, 'trend_color', '#399cff')
         self.assertTrue(contains('#399cff'))
         with patch('qt_dialogs.QColorDialog.getColor',return_value=QColor('#08befa')):
-            QTest.mouseClick(dialog.custom_color,Qt.LeftButton)
+            self.choose_swatch(dialog, 'trend_color', 'custom')
         self.assertTrue(contains('#08befa'))
         w.set_view_mode('auto')
         self.finish_animation()
@@ -237,12 +1101,28 @@ class HUDInteractionTests(unittest.TestCase):
         self.finish_animation()
         self.assertFalse(w.pin)
         self.assertEqual(read_preferences(w.preferences_path)['display']['trend_color'],'#08befa')
-        QTest.mouseClick(dialog.swatches[''],Qt.LeftButton)
+        self.choose_swatch(dialog, 'trend_color', 'theme')
         self.assertEqual(read_preferences(w.preferences_path)['display']['trend_color'],'theme')
         self.assertTrue(contains(w._active_theme()['accent'].lower()))
-        dialog.reset()
+        self.choose_swatch(dialog, 'trend_color', '')
+        self.assertNotIn('trend_color', read_preferences(w.preferences_path)['display'])
+        self.assertTrue(contains('#6ef087'))
+        self.choose_swatch(dialog, 'trend_color', '#26bd76')
         self.assertTrue(contains('#26bd76'))
-        self.assertTrue(dialog.swatches['#26bd76'].isChecked())
+        dialog.reset()
+        self.assertTrue(contains('#6ef087'))
+        self.assertNotIn('trend_color', w.display_options)
+        self.assertEqual(dialog.color_buttons['trend_color'].toolTip(), w._active_theme()['green'].upper())
+
+    def choose_swatch(self, dialog, key, color):
+        QTest.mouseClick(dialog.color_buttons[key], Qt.LeftButton)
+        self.app.processEvents()
+        menu = dialog.color_menu
+        self.assertTrue(menu.isVisible())
+        action = next(a for a in menu.actions() if a.data() == color)
+        QTest.mouseClick(menu, Qt.LeftButton, pos=menu.actionGeometry(action).center())
+        self.app.processEvents()
+        self.assertFalse(menu.isVisible())
 
     def test_wrench_colors_and_rate_mode_are_independent_and_persisted(self):
         from PySide6.QtGui import QColor
@@ -250,23 +1130,27 @@ class HUDInteractionTests(unittest.TestCase):
         self.expand()
         w.show_display_options()
         dialog=w.display_dialog
-        self.assertTrue(dialog.wrench_swatches['#26bd76'].isChecked())
+        QTest.mouseClick(dialog.tabs.button(1), Qt.LeftButton)
+        self.assertNotIn('wrench_color', w.display_options)
+        self.assertEqual(dialog.color_buttons['wrench_color'].toolTip(), w._active_theme()['green'].upper())
         self.assertTrue(dialog.rate_buttons['model'].isChecked())
         w.performance=dict(kind='completed_turn',turn_id='tt',tokens_per_second=20,
                            model_tokens_per_second=50,output_tokens=200)
         QTest.mouseClick(dialog.rate_buttons['total'],Qt.LeftButton)
         self.assertEqual(w.rate,20)
-        QTest.mouseClick(dialog.wrench_swatches['#399cff'],Qt.LeftButton)
-        self.assertTrue(dialog.swatches['#26bd76'].isChecked())
+        self.choose_swatch(dialog, 'wrench_color', '#399cff')
+        self.assertNotIn('trend_color', w.display_options)
+        self.assertEqual(dialog.color_buttons['trend_color'].toolTip(), w._active_theme()['green'].upper())
         with patch('qt_dialogs.QColorDialog.getColor',return_value=QColor('#fa21bc')):
-            QTest.mouseClick(dialog.wrench_custom,Qt.LeftButton)
+            self.choose_swatch(dialog, 'wrench_color', 'custom')
         saved=read_preferences(w.preferences_path)['display']
         self.assertEqual((saved['wrench_color'],saved['rate_mode']),('#fa21bc','total'))
         QTest.mouseClick(dialog.rate_buttons['model'],Qt.LeftButton)
         self.assertEqual(w.rate,50)
         self.assertEqual(w.performance['tokens_per_second'],20)
         dialog.reset()
-        self.assertTrue(dialog.wrench_swatches['#26bd76'].isChecked())
+        self.assertNotIn('wrench_color', w.display_options)
+        self.assertEqual(dialog.color_buttons['wrench_color'].toolTip(), w._active_theme()['green'].upper())
         self.assertTrue(dialog.rate_buttons['model'].isChecked())
 
     def test_first_token_across_views_and_one_point_per_turn(self):
@@ -274,6 +1158,7 @@ class HUDInteractionTests(unittest.TestCase):
         from composer import ComposerStrip
         from datetime import datetime, timezone
         w = self.w
+        w.set_skin('obsidian')
         w.loading = w.follow = False
         w.thread = w.load_target = 'one'
         tail = SessionTelemetry(Path('unused'),'one')
@@ -354,15 +1239,104 @@ class HUDInteractionTests(unittest.TestCase):
         self.finish_animation()
         w.show_display_options()
         d=w.display_dialog
-        self.assertTrue(d.ring_swatches['#26bd76'].isChecked())
+        QTest.mouseClick(d.tabs.button(1), Qt.LeftButton)
+        self.assertNotIn('ring_color', w.display_options)
+        self.assertEqual(d.color_buttons['ring_color'].toolTip(), w._active_theme()['green'].upper())
         with patch('qt_dialogs.QColorDialog.getColor',return_value=QColor('#aabbcc')):
-            QTest.mouseClick(d.ring_custom,Qt.LeftButton)
+            self.choose_swatch(d, 'ring_color', 'custom')
         saved=read_preferences(w.preferences_path)['display']
         self.assertEqual(saved['ring_color'],'#aabbcc')
-        self.assertTrue(d.wrench_swatches['#26bd76'].isChecked())
-        self.assertTrue(d.swatches['#26bd76'].isChecked())
+        self.assertNotIn('wrench_color', w.display_options)
+        self.assertEqual(d.color_buttons['wrench_color'].toolTip(), w._active_theme()['green'].upper())
+        self.assertNotIn('trend_color', w.display_options)
+        self.assertEqual(d.color_buttons['trend_color'].toolTip(), w._active_theme()['green'].upper())
         d.reset()
-        self.assertTrue(d.ring_swatches['#26bd76'].isChecked())
+        self.assertNotIn('ring_color', w.display_options)
+        self.assertEqual(d.color_buttons['ring_color'].toolTip(), w._active_theme()['green'].upper())
+
+    def test_reply_growth_animates_only_this_turn_without_changing_speed(self):
+        from composer import ComposerStrip
+        w = self.w
+        w._init_demo_data()
+        w._apply_demo_state('running')
+        w.follow = True
+        w.confirmed_thread = w.thread
+        w.performance.update(turn_id='t', output_tokens=1697, model_tokens_per_second=50.26,
+                             sample_age_ms=6000, tokens_per_second=7.27)
+        w.select_rate()
+        frame = dict(hwnd=101, reply_size=[12, 80])
+        w._observe_reply(frame)
+        self.assertEqual(w.hud_snapshot()['turn']['output_state'], 'hold')
+        for i, mode in enumerate(('expanded', 'compact', 'floating', 'auto')):
+            w.set_view_mode(mode)
+            w.panel_open = False
+            if mode == 'auto':
+                w.composer_strip = ComposerStrip.fit(dict(x=0,y=0,width=500,height=100,composer_slot=(20,60,174,88)))
+            frame['reply_size'][1] += 10
+            w._observe_reply(frame)
+            w.draw()
+            self.finish_animation()
+            w.grab()
+            self.assertEqual(w._paint_snapshot['header']['status_label'], '渲染中')
+            self.assertEqual(w._paint_snapshot['turn']['speed_value'], '~50.3')
+            self.assertIsNotNone(w._activity_box)
+            self.assertTrue(w._activity_timer.isActive())
+            with patch('qt_painters.time.monotonic', return_value=10.9):
+                image = w.grab().toImage()
+            with patch('qt_painters.time.monotonic', return_value=11.65):
+                self.assertNotEqual(image, w.grab().toImage())
+        with patch('runtime.time.monotonic',return_value=w._reply_until+.1):
+            w._observe_reply(frame)
+            self.assertEqual(w.hud_snapshot()['turn']['output_state'], 'hold')
+        w._observe_reply(dict(hwnd=101, reply_size=[19, 512]))
+        self.assertEqual(w.hud_snapshot()['turn']['output_state'], 'hold')
+        w.performance['timing'].update(tool_count=1, tool_names=['exec'], tool_elapsed_ms=250)
+        w._observe_reply(dict(hwnd=101, reply_size=[19, 615]))
+        self.assertFalse(w._watch_output)
+        self.assertEqual(w.hud_snapshot()['header']['status_label'], '工具执行中')
+        w.performance['timing']['tool_count'] = 0
+        w._observe_reply(dict(hwnd=101, reply_size=[19, 709]))
+        w._observe_reply(dict(hwnd=101, reply_size=[19, 742]))
+        w.set_language('en')
+        self.assertEqual(w.hud_snapshot()['header']['status_label'], 'Rendering')
+        w.confirmed_thread = 'another'
+        w._observe_reply(frame)
+        self.assertFalse(w._watch_output)
+        self.assertEqual(w.hud_snapshot()['turn']['output_state'], 'hold')
+        w.tail.active = False
+        w.performance.update(kind='completed_turn', model_tokens_per_second=49.93)
+        w.select_rate()
+        self.assertFalse(w.hud_snapshot()['turn']['output_state'])
+        self.assertEqual(w.hud_snapshot()['turn']['speed_value'], '49.9')
+
+    def test_output_color_and_help_follow_settings_and_language(self):
+        from qt_controls import HelpDot
+        from PySide6.QtWidgets import QToolTip
+        w = self.w
+        w.show_display_options()
+        d = w.display_dialog
+        QTest.mouseClick(d.tabs.button(1), Qt.LeftButton)
+        self.assertNotIn('render_color', w.display_options)
+        self.assertEqual(d.color_buttons['render_color'].toolTip(), w._active_theme()['green'].upper())
+        self.choose_swatch(d, 'render_color', '#399cff')
+        self.assertEqual(read_preferences(w.preferences_path)['display']['render_color'], '#399cff')
+        self.assertNotIn('wrench_color', w.display_options)
+        self.assertEqual(d.color_buttons['wrench_color'].toolTip(), w._active_theme()['green'].upper())
+        d.reset()
+        self.assertNotIn('render_color', w.display_options)
+        self.assertEqual(d.color_buttons['render_color'].toolTip(), w._active_theme()['green'].upper())
+        QTest.mouseClick(d.tabs.button(0), Qt.LeftButton)
+        help_dot = next(b for b in d.findChildren(HelpDot) if '600' in b.toolTip())
+        self.assertIn('模型均速', help_dot.toolTip())
+        w.set_language('en')
+        self.assertNotRegex(help_dot.toolTip(), '[一-龥]')
+        help_dot.setFocus()
+        with patch.object(QToolTip, 'showText') as show:
+            QTest.keyClick(help_dot, Qt.Key_Space)
+            QTest.keyClick(help_dot, Qt.Key_Return)
+            QTest.mouseClick(help_dot, Qt.LeftButton)
+            self.assertEqual(show.call_count, 3)
+            self.assertIn('600', show.call_args.args[1])
 
     def test_no_new_output_holds_the_display_until_real_completion(self):
         w = self.w
@@ -401,6 +1375,7 @@ class HUDInteractionTests(unittest.TestCase):
     def test_wait_styles_motion_and_persisted_dragon_palette(self):
         from PySide6.QtGui import QColor
         w = self.w
+        w.set_skin('obsidian')
         w._init_demo_data()
         w._apply_demo_state('running')
         w.rate = None
@@ -504,6 +1479,7 @@ class HUDInteractionTests(unittest.TestCase):
 
     def test_wrench_repaints_only_its_box_and_stops_on_resume(self):
         w = self.w
+        w.set_skin('obsidian')
         w._init_demo_data()
         w._apply_demo_state('running')
         w.performance.update(output_tokens=200,tokens_per_second=20,model_tokens_per_second=50)
@@ -532,12 +1508,84 @@ class HUDInteractionTests(unittest.TestCase):
         self.assertFalse(w._activity_timer.isActive())
         self.assertIsNone(w._activity_box)
 
+    def test_all_quota_dials_empty_left_of_twelve_first(self):
+        from PySide6.QtCore import QRectF
+        from PySide6.QtGui import QColor
+        import skin_art, skin_ocean, skin_cosmos
+        from skins import SKINS, hud_theme
+        for key in SKINS:
+            theme = hud_theme(key)
+            for ticks in (5,7):
+                with self.subTest(key=key, ticks=ticks):
+                    image = QImage(320,320,QImage.Format_RGB32)
+                    image.fill(QColor(theme['surface']))
+                    with QPainter(image) as p:
+                        p.scale(6,6)
+                        box = QRectF(7,7,38,38)
+                        if key == 'cosmos':
+                            skin_cosmos.polar_dial(p,box,75,ticks,'',theme)
+                        elif key == 'ocean':
+                            skin_ocean.tide(p,box,75,'',theme,ticks)
+                        else:
+                            skin_art.dial(p,box,75,ticks,theme)
+                    if key=='industrial':
+                        # At 75% remaining only a red needle at nine o'clock marks the elapsed quarter.
+                        from skin_industrial import NEEDLE
+                        red=QColor(NEEDLE)
+                        self.assertGreater(sum(image.pixelColor(x,y)==red for x in range(39,79)
+                                               for y in range(140,172)),35)
+                        self.assertFalse(any(image.pixelColor(x,y)==QColor('#30bd79')
+                                             for x in range(38,275,3) for y in range(38,275,3)))
+                        continue
+                    green = QColor(theme.get('quota_ring', theme.get('tide_ring', theme['green'])))
+                    def green_pixels(start):
+                        return sum(image.pixelColor(x,y)==green for x in range(start,start+55)
+                                   for y in range(33,89))
+                    self.assertLess(green_pixels(64), 10)
+                    self.assertGreater(green_pixels(193), 100)
+
+    def test_margin_motion_scoped_to_activity_and_user_choice(self):
+        w=self.w
+        w._init_demo_data()
+        w.set_skin('cyber')
+        w._apply_demo_state('running')
+        w._toast_until=0
+        w._toast_text=''
+        with patch('hud_qt.motion_allowed',return_value=True):
+            w.draw()
+            self.finish_animation()
+            w.grab()
+            self.assertTrue(w._margin_motion)
+            self.assertTrue(w._pulse_timer.isActive())
+            self.assertFalse(w._pulse_region().contains(w.rect().center()))
+            w.repaint()
+            with patch.object(w,'_paint_expanded',wraps=w._paint_expanded) as paint:
+                w.repaint(w._pulse_region())
+                paint.assert_not_called()
+            w.show_display_options()
+            d=w.display_dialog
+            QTest.mouseClick(d.tabs.button(1),Qt.LeftButton)
+            self.assertTrue(d.margin_motion.isVisible())
+            QTest.mouseClick(d.margin_motion,Qt.LeftButton)
+            self.assertFalse(w._margin_motion)
+            self.assertFalse(read_preferences(w.preferences_path)['display']['margin_motion'])
+            QTest.mouseClick(d.margin_motion,Qt.LeftButton)
+            d.accept()
+            w._apply_demo_state('calibrated')
+            w.draw()
+            self.assertFalse(w._margin_motion)
+        with patch('hud_qt.motion_allowed',return_value=False):
+            w._apply_demo_state('running')
+            w.draw()
+            self.assertFalse(w._margin_motion)
+
     def test_clock_gap_tracks_elapsed_fraction_inside_one_visible_segment(self):
         import math
         from PySide6.QtCore import QRectF
         from PySide6.QtGui import QColor
         from hud_model import GREEN, GREEN_LIGHT, reset_percent, reset_clock_text
         w = self.w
+        w.set_skin('obsidian')
         theme = w._active_theme()
         now = 1700000000
         for ticks, seconds, elapsed in [(7,86400,4*3600), (7,86400,5*3600), (5,3600,600)]:
@@ -588,8 +1636,9 @@ class HUDInteractionTests(unittest.TestCase):
                                     if key.endswith(('后重置', '后')) and abs(value[0].center().y()-badge.center().y()) < 2)
                 self.assertLessEqual(width, reset.width())
                 self.assertLess(badge.right(), reset.left())
-                right, amount_width = drawn[remaining]
-                self.assertLess(reset.right(), right.right()-amount_width)
+                right, amount_width = drawn[remaining.removeprefix('余 ')]
+                self.assertIn('余', drawn)
+                self.assertLess(reset.right(), right.right()-amount_width-drawn['余'][1])
                 self.mouse(QEvent.MouseMove, self.hit(f'quota-{index}'))
                 self.assertIn(threshold, w._tooltip._text)
 
@@ -633,11 +1682,15 @@ class HUDInteractionTests(unittest.TestCase):
         from PySide6.QtWidgets import QPushButton
         w = self.w
         w.auto_probe.demo = w.auto_probe.guard.demo = True
-        screen = SimpleNamespace(availableGeometry=lambda: QRect(-4900, -2400, 680, 392))
+        screen = SimpleNamespace(availableGeometry=lambda: QRect(-4900, -2400, 680, 280))
         with patch.object(w, 'screen', return_value=screen):
             for open_dialog, name in [(w.show_quota_guard,'guard_dialog'), (w.show_display_options,'display_dialog')]:
                 open_dialog()
                 dialog = getattr(w, name)
+                if name == 'display_dialog':
+                    for i in (1, 0, 2):
+                        QTest.mouseClick(dialog.tabs.button(i), Qt.LeftButton)
+                        self.assertEqual(dialog.pages.currentIndex(), i)
                 self.app.processEvents()
                 self.assertTrue(screen.availableGeometry().contains(dialog.frameGeometry()), dialog.frameGeometry())
                 scroll = dialog.scroll
@@ -686,8 +1739,10 @@ class HUDInteractionTests(unittest.TestCase):
         self.assertTrue(dialog.buttons[300,'off'].isChecked())
         self.assertTrue(dialog.buttons[10080,'off'].isChecked())
         self.assertEqual(dialog.intervals.checkedId(), 30)
-        QTest.mouseClick(dialog.intervals.button(15), Qt.LeftButton)
+        self.assertFalse(dialog.intervals.button(15).isEnabled())
         QTest.mouseClick(dialog.buttons[300,'hello'], Qt.LeftButton)
+        self.assertTrue(dialog.intervals.button(15).isEnabled())
+        QTest.mouseClick(dialog.intervals.button(15), Qt.LeftButton)
         QTest.mouseClick(dialog.buttons[10080,'probe'], Qt.LeftButton)
         QTest.mouseClick(dialog.save_button, Qt.LeftButton)
         self.assertFalse(dialog.isVisible())
@@ -804,6 +1859,7 @@ class HUDInteractionTests(unittest.TestCase):
 
     def test_plus_dual_clocks_are_independent_and_clear_on_pro(self):
         w = self.w
+        w.set_skin('obsidian')
         now = time.time()
         w.loading = False
         w.account_boundary.not_before = now - 60
@@ -884,7 +1940,7 @@ class HUDInteractionTests(unittest.TestCase):
                                          event(now-10,week)+'{bad}\n', encoding='utf8')
         def refresh_from_menu():
             menu = self.app.activePopupWidget()
-            next(a for a in menu.actions() if a.text() == '刷新额度快照').trigger()
+            next(a for a in menu.actions() if a.text() == '刷新额度').trigger()
             menu.close()
 
         QTimer.singleShot(0, refresh_from_menu)
@@ -1000,6 +2056,7 @@ class HUDInteractionTests(unittest.TestCase):
 
     def test_pulse_avoids_remeasuring_expanded_card_and_preserves_hits(self):
         w = self.w
+        w.set_skin('obsidian')
         self.expand()
         w._toast_text = ''
         with patch.object(w, '_cost_detail', wraps=w._cost_detail) as measure:
@@ -1022,6 +2079,7 @@ class HUDInteractionTests(unittest.TestCase):
 
     def test_small_card_pulse_preserves_hits_and_skips_full_repaint(self):
         w = self.w
+        w.set_skin('obsidian')
         for mode, painter in [('compact', '_paint_compact'), ('floating', '_paint_pill')]:
             w.set_view_mode(mode)
             self.finish_animation()
@@ -1213,7 +2271,11 @@ class HUDInteractionTests(unittest.TestCase):
                     continue
                 dot = next(r for r, k, _ in w._hit_regions if k == 'context-compaction')
                 pixel = image.pixelColor(dot.center().toPoint())
-                self.assertEqual(pixel.name(), theme[{0:'muted',6:'warn',12:'danger'}[count]])
+                if count:
+                    self.assertEqual(pixel.name(), theme[{6:'warn',12:'danger'}[count]])
+                else:
+                    self.assertNotEqual(pixel.name(), theme['muted'])
+                self.assertTrue(any(k == 'context-count' and f'{count}' in tip for _, k, tip in w._hit_regions))
                 title, length, _ = labels[w.ui('上下文窗口')]
                 self.assertLess(title.left()+length, dot.left())
                 self.assertGreater(percent.left(), dot.right())
@@ -1222,7 +2284,7 @@ class HUDInteractionTests(unittest.TestCase):
                 amount, length, _ = next(v for k, v in labels.items() if k.endswith(' / 999.99B'))
                 self.assertLessEqual(length, amount.width())
                 self.assertGreater(amount.left(), percent.right())
-                self.assertTrue(any(w.ui(f'压缩记录 {count} 次') in k for k in labels))
+                self.assertTrue(any(w.ui(f'压缩 {count} 次') in k for k in labels))
 
     def test_compaction_dot_uses_deduplicated_session_telemetry(self):
         from telemetry import SessionTelemetry
@@ -1252,6 +2314,7 @@ class HUDInteractionTests(unittest.TestCase):
         w.show_display_options()
         dialog = w.display_dialog
         self.app.processEvents()
+        QTest.mouseClick(dialog.tabs.button(2), Qt.LeftButton)
         normal, tight = dialog.compaction_boxes
         self.assertEqual((normal.value(), tight.value()), (5, 10))
         def enter(box, n):
@@ -1316,12 +2379,12 @@ class HUDInteractionTests(unittest.TestCase):
         snap = w.hud_snapshot()
         snap['context_window'] = dict(used=8770, limit=10000, free=1230, percent=87.7)
         w.display_options['trend_color'] = '#9972ff'
-        for skin, green in [('forest','#26bd76'),('frosted','#087d50')]:
+        for skin, green in [('forest','#6ef087'),('frosted','#087d50')]:
             w.set_skin(skin)
             theme = w._active_theme()
             for mix in (None,dict(counts=dict(messages=7000,system=1000,tools=770),overflow=False)):
                 snap['context_mix'] = mix
-                rows = context_rows(snap,theme['dark'])
+                rows = context_rows(snap,theme['dark'],theme)
                 if rows:
                     self.assertEqual(rows[0][2],green)
                     self.assertEqual(len(set(r[2] for r in rows)),4)
@@ -1339,6 +2402,55 @@ class HUDInteractionTests(unittest.TestCase):
                         w._paint_context(painter,QRectF(0,0,320,65),snap,theme,None,None)
                     self.assertEqual(painter.percent_color, theme[ink])
                     self.assertEqual(img.pixelColor(26,30).name(), green)
+
+    def test_collapsed_log_keeps_counting_until_context_is_shown(self):
+        import json
+        from hud_fixtures import amount, obj, raw, snap, start
+        from telemetry import SessionTelemetry
+        w = self.w
+        self.use_pill()
+        path = Path(self.folder.name) / 'log.jsonl'
+        w.sessions = [dict(id='s1', name='test', files=[str(path)])]
+
+        def append(*events):
+            with path.open('a', encoding='utf8') as stream:
+                for event in events:
+                    if event['payload'].get('type') == 'token_count':
+                        event['payload']['info']['model_context_window'] = 2000
+                    stream.write(json.dumps(event) + '\n')
+
+        def drain():
+            w.log_pool.submit(lambda: None).result(timeout=10)
+            w.pump_queue()
+
+        append(start(), obj('response_item', dict(type='message', role='user',
+               content=[dict(type='input_text', text='first question')]), 1), raw(), snap())
+        with patch('context_mix.local_encoder', side_effect=AssertionError('hidden tokenization')):
+            w.bind('s1', manual=True)
+            drain()
+            self.assertIsNone(w.error)
+            self.assertEqual(w.total, 120)
+            self.assertIsNone(w.tail._mix_jobs)
+            append(raw('r2', s=3), snap(amount(i=230), s=4))
+            w.poll_logs_once()
+            drain()
+            self.assertEqual(w.total, 250)
+            w.set_view_mode('compact')
+            w.display_options['full'] = ['context']
+            self.expand()
+            drain()
+            self.assertIsNone(w.error)
+            self.assertIsNone(w.tail.context_mix.snapshot)
+        self.collapse()
+        w.display_options['full'] = []
+        self.expand()
+        drain()
+        reference = SessionTelemetry(path, 's1').poll()
+        self.assertIsNotNone(reference.context_mix.snapshot)
+        self.assertEqual(w.performance['context_mix'], reference.context_mix.snapshot)
+        self.assertEqual(w.tail.totals, reference.totals)
+        self.assertEqual(w.tail.offsets, reference.offsets)
+        self.assertFalse(w.hud_snapshot()['mix_pending'])
 
     def test_context_overflow_hover_shows_scaled_and_original_counts(self):
         w = self.w
@@ -1406,62 +2518,87 @@ class HUDInteractionTests(unittest.TestCase):
                 self.assertIn('系统提示', w._tooltip._text)
                 self.assertIn('66.00%', w._tooltip._text)
 
-    def test_fresh_expanded_panel_follows_system_until_manually_overridden(self):
+    def test_fresh_expanded_panel_uses_fixed_skin_and_live_theme_changes(self):
         w = self.w
-        self.assertEqual((w.view_mode, w._display_state, w.skin), ('expanded','expanded','system'))
+        self.assertEqual((w.view_mode, w._display_state, w.skin), ('expanded','expanded','ocean'))
         w._set_hover(False, force=True)
         w._commit_hover_collapse()
         self.finish_animation()
         self.assertEqual(w._display_state, 'expanded')
-        self.assertTrue(any(key == 'collapse' and '取消固定' in tip for _,key,tip in w._hit_regions))
+        self.assertTrue(any(key == 'collapse' and tip == '收起到小浮窗' for _,key,tip in w._hit_regions))
         w.show_settings()
-        self.assertEqual(w.settings_dialog.theme.currentData(), 'system')
+        self.assertEqual(w.settings_dialog.theme.currentData(), 'ocean')
         w.show_model_watch()
-        for scheme, color in ((Qt.ColorScheme.Light,'#ffffff'),(Qt.ColorScheme.Dark,'#000000')):
-            w._system_scheme_changed(scheme)
-            self.assertEqual(w._active_theme()['bg'], color)
-            self.assertEqual(w._watch_dialog.palette_data['surface'], color)
-            self.assertIn(color, w.settings_dialog.styleSheet())
+        from skins import hud_theme
+        for name in ('frosted','obsidian','ocean'):
+            theme = hud_theme(name)
+            w.set_skin(name)
+            self.assertEqual(w._active_theme()['bg'], theme['bg'])
+            self.assertEqual(w._watch_dialog.palette_data['surface'], theme['surface'])
+            self.assertIn(theme['surface'], w.settings_dialog.styleSheet())
         w.set_skin('forest')
-        w._system_scheme_changed(Qt.ColorScheme.Light)
-        self.assertEqual(w._active_theme()['bg'], '#1b3128')
+        self.assertEqual(w._active_theme()['bg'], '#0f2618')
         self.assertEqual(read_preferences(w.preferences_path)['skin'], 'forest')
         self.assertEqual(w.settings_dialog.theme.currentData(), 'forest')
         w.set_skin('system')
-        w._system_scheme_changed(Qt.ColorScheme.Dark)
-        self.assertEqual(read_preferences(w.preferences_path)['skin'], 'system')
-        w.toggle_pin_view()
+        self.assertEqual(read_preferences(w.preferences_path)['skin'], 'forest')
+        w._trigger_action('collapse')
         self.finish_animation()
         self.assertEqual(w._display_state, 'pill')
-        w.toggle_pin_view()
+        w.set_view_mode('expanded')
         self.finish_animation()
         self.assertEqual(read_preferences(w.preferences_path)['view_mode'], 'expanded')
 
-    def test_about_plugin_opens_repository_below_version_only_on_click(self):
+    def test_about_plugin_opens_repository_from_settings_only_on_click(self):
         from PySide6.QtCore import QUrl
         w = self.w
         for opens in (True, False):
-            actions = []
-            def choose_about():
-                menu = self.app.activePopupWidget()
-                try:
-                    actions.extend(a.text() for a in menu.actions())
-                    action = next((a for a in menu.actions() if a.text() == '关于本插件'), None)
-                    if action:
-                        QTest.mouseClick(menu, Qt.LeftButton, pos=menu.actionGeometry(action).center())
-                finally:
-                    menu.close()
             with patch('qt_dialogs.QDesktopServices.openUrl', return_value=opens) as browser, \
                     patch.object(w, '_show_toast') as toast:
-                QTimer.singleShot(0, choose_about)
-                w._show_context_menu(w.geometry().center())
-                version = next(i for i, label in enumerate(actions) if label.startswith('检查更新'))
-                self.assertEqual(actions[version+1], '关于本插件')
+                w.show_settings()
+                browser.assert_not_called()
+                QTest.mouseClick(w.settings_dialog.about, Qt.LeftButton)
                 browser.assert_called_once_with(QUrl('https://github.com/zhaotingding/Astra_Take_me_away'))
                 if opens:
                     toast.assert_not_called()
                 else:
                     toast.assert_called_once()
+
+    def test_ocean_cost_fits_one_row_and_preserves_separate_targets(self):
+        w = self.w
+        w._init_demo_data()
+        w.set_skin('ocean')
+        for language in ('zh', 'en'):
+            w.set_language(language)
+            w.cost.update(turn='$19.11',session='$1,779.49')
+            w.draw()
+            self.finish_animation()
+            w.grab()
+            layout = w._expanded_parts(w._paint_snapshot)[0]
+            self.assertEqual(layout.cost_title, layout.amounts)
+            self.assertEqual(layout.cost_title.top, layout.quotas.bottom + 4)
+            rects = {key:rect for rect,key,_ in w._hit_regions}
+            for key in ('anttrail', 'cost-turn', 'cost-session'):
+                self.assertEqual(rects[key].top(),layout.cost_title.top)
+                self.assertEqual(w._hit_test(rects[key].center())[0],key)
+            self.assertLess(rects['cost-turn'].right(), rects['cost-session'].left())
+            self.assertLess(rects['cost-session'].right(), rects['anttrail'].left())
+            w.cost.update(session='$1,234,567.89')
+            w.draw()
+            self.finish_animation()
+            w.grab()
+            wrapped = w._expanded_parts(w._paint_snapshot)[0]
+            self.assertEqual(wrapped.cost_title.bottom, wrapped.amounts.top)
+            self.assertEqual(wrapped.height-layout.height,19)
+            rects = {key:rect for rect,key,_ in w._hit_regions}
+            self.assertLess(rects['anttrail'].bottom(), rects['cost-session'].top())
+            self.assertEqual(layout.quotas,wrapped.quotas)
+        w.set_skin('forest')
+        w.cost.update(turn='$15.68',session='$394.03')
+        w.draw()
+        self.finish_animation()
+        unchanged = w._expanded_parts(w._paint_snapshot)[0]
+        self.assertEqual(unchanged.cost_title.bottom, unchanged.amounts.top)
 
     def test_anttrail_previews_locally_and_only_opens_the_explicit_link(self):
         self.use_pill()
@@ -1473,29 +2610,50 @@ class HUDInteractionTests(unittest.TestCase):
         self.expand()
         height = w.logical_height
         rects = {action: rect for rect, action, _ in w._hit_regions}
-        self.assertLess(rects['anttrail'].bottom(), rects['cost-session'].top())
+        self.assertGreater(rects['anttrail'].left(), rects['cost-session'].right())
+        self.assertFalse(rects['anttrail'].intersects(rects['cost-session']))
         self.assertLessEqual(rects['anttrail'].width(), 36)
         self.mouse(QEvent.MouseMove, self.hit('anttrail'))
         self.assertIn('AntTrail · 蚁径', w._tooltip._text)
         with patch('qt_dialogs.QDesktopServices.openUrl', return_value=True) as browser:
-            for dismiss in (True, False):
+            from PySide6.QtWidgets import QToolTip
+            for action in ('dismiss','body','github'):
                 point = self.hit('anttrail')
                 self.mouse(QEvent.MouseButtonPress, point)
                 self.mouse(QEvent.MouseButtonRelease, point)
                 self.app.processEvents()
                 menu = self.app.activePopupWidget()
                 self.assertIsInstance(menu, QMenu)
-                intro = menu.actions()[0].defaultWidget().text()
+                self.assertEqual(len(menu.actions()),1)
+                label = menu.actions()[0].defaultWidget()
+                intro = label.text()
                 self.assertIn('AntTrail', intro)
-                self.assertIn('Skill', intro)
-                self.assertIn('自动加载', intro)
+                self.assertIn('让智能体在工作中积累经验，让经验跨越对话、模型与智能体，成为项目持续演化的知识。', intro)
+                self.assertNotIn('https://',intro)
+                self.assertIn("alt='GitHub'",intro)
                 browser.assert_not_called()
-                if dismiss:
+                if action == 'dismiss':
                     QTest.keyClick(menu, Qt.Key_Escape)
                     browser.assert_not_called()
+                elif action == 'body':
+                    QTest.mouseClick(label,Qt.LeftButton,pos=QPoint(24,label.height()-14))
+                    browser.assert_not_called()
+                    if w._menu_open:
+                        QTest.keyClick(menu,Qt.Key_Escape)
                 else:
-                    link = menu.actions()[-1]
-                    QTest.mouseClick(menu, Qt.LeftButton, pos=menu.actionGeometry(link).center())
+                    # Locate the actual inline image after wrapping, independent of system font metrics.
+                    targets=[]
+                    label.linkHovered.connect(targets.append)
+                    for x in range(10,label.width()-8,4):
+                        pt=QPoint(x,label.height()-14)
+                        self.app.sendEvent(label,QMouseEvent(QEvent.MouseMove,QPointF(pt),
+                            QPointF(label.mapToGlobal(pt)),Qt.NoButton,Qt.NoButton,Qt.NoModifier))
+                        if targets and targets[-1]:
+                            break
+                    self.assertEqual(targets,['anttrail'])
+                    self.assertEqual(QToolTip.text(),'https://github.com/zhaotingding/anttrail')
+                    browser.assert_not_called()
+                    QTest.mouseClick(label,Qt.LeftButton,pos=pt)
                     browser.assert_called_once_with(QUrl('https://github.com/zhaotingding/anttrail'))
                 self.app.processEvents()
                 self.assertFalse(w._menu_open)
@@ -1530,7 +2688,7 @@ class HUDInteractionTests(unittest.TestCase):
             self.finish_animation()
             collapsed = w.logical_height
             self.assertEqual(basis_count(), 0)
-            self.assertEqual(collapsed, w._detail_layout(snap, w.logical_width).detail_top + 14)
+            self.assertEqual(collapsed, w._detail_layout(snap, w.logical_width).detail_top + 10)
             click('cost-turn')
             self.assertEqual(w.cost_scope, 'turn')
             self.assertEqual(basis_count(), 1)
@@ -1810,7 +2968,7 @@ class HUDInteractionTests(unittest.TestCase):
         self.assertEqual(panel.probe_records.topLevelItem(0).text(1), '额度守护')
         self.assertEqual(panel.probe_records.topLevelItem(0).text(2), 'Manual')
         self.assertEqual(w.hud_snapshot()['quotas'][0]['pace_label'], '正常用额度')
-        self.assertEqual(w.hud_snapshot()['header']['status_label'], 'Final')
+        self.assertEqual(w.hud_snapshot()['header']['status_label'], 'Calibrated')
         self.assertIn('Probe 3', panel.run_btn.text())
         self.assertEqual(read_preferences(w.preferences_path)['language'], 'en')
         write_preferences(w.preferences_path, 'forest', False, False)
@@ -1822,21 +2980,12 @@ class HUDInteractionTests(unittest.TestCase):
             restored.close()
             restored.meter.db.close()
             restored.deleteLater()
-        seen = []
-        def select_chinese():
-            menu = QApplication.activePopupWidget()
-            seen.extend(a.text() for a in menu.actions())
-            for action in menu.actions():
-                if action.text() == 'Language / 语言':
-                    action.menu().actions()[1].trigger()
-                    break
-            menu.close()
-        QTimer.singleShot(0, select_chinese)
-        w._show_context_menu(w.geometry().center())
-        self.assertIn('Panel settings', seen)
+        settings.language_box.setFocus()
+        QTest.keyClick(settings.language_box, Qt.Key_Up)
+        self.app.processEvents()
         self.assertEqual(w.language, 'zh')
         self.assertEqual(settings.language_box.currentData(), 'zh')
-        self.assertEqual(panel.config_tab.text(), '指纹配置')
+        self.assertEqual(panel.config_tab.text(), '抽检设置')
         self.assertEqual(panel.inputs[0].toPlainText(), '17 8 33')
         self.assertEqual(panel.bank_inputs[0].toPlainText(), '42 31 98')
         self.assertEqual(guard.save_button.text(), '保存设置')
@@ -1889,21 +3038,26 @@ class HUDInteractionTests(unittest.TestCase):
             choose.assert_called_once()
         run_menu('锁定位置')
         self.assertEqual(menus[0], menus[1])
+        self.assertEqual(len([x for x in menus[0] if x]), 12)
+        self.assertIn('参加内测', menus[0])
+        self.assertNotIn('固定完整面板', menus[0])
+        self.assertIn('外观主题', menus[0])
+        self.assertTrue({'退出 Astra', '视图', '显示设置…', '刷新额度', '重新读取对话'} <= set(menus[0]))
         self.assertTrue(w.pin)
         run_menu('解锁位置', gear=True)
         self.assertFalse(read_preferences(w.preferences_path)['pin'])
         with patch('updates.check', side_effect=OSError('offline')) as check:
-            run_menu('检查更新')
+            run_menu('设置与更新')
             QTest.qWait(80)
             check.assert_called_once()
             self.assertIn('检查失败', w.settings_dialog.status.text())
             self.assertTrue(w.settings_dialog.refresh.isEnabled())
 
-    def test_unpin_does_not_reopen_under_stationary_pointer(self):
+    def test_collapse_does_not_reopen_under_stationary_pointer(self):
         w = self.w
         w.set_hover_opens_panel(True)
         w._set_hover(True, force=True)
-        w.toggle_pin_view()
+        w._trigger_action('collapse')
         self.finish_animation()
         w._set_hover(True, force=True)
         w._commit_hover_expand()
@@ -1946,7 +3100,7 @@ class HUDInteractionTests(unittest.TestCase):
             self.assertEqual(w._display_state, 'expanded')
             opened = w._active_theme()
             self.assertEqual(opened['surface'], '#181818')
-            w.toggle_pin_view()
+            w.set_view_mode('expanded')
             self.finish_animation()
             self.assertEqual(w._active_theme(), opened)
 
@@ -1985,7 +3139,7 @@ class HUDInteractionTests(unittest.TestCase):
             self.finish_animation()
             self.assertEqual(w.geometry(), moved)
 
-    def test_right_click_pins_and_header_only_collapses_at_saved_position(self):
+    def test_right_click_full_view_and_header_collapse_at_saved_position(self):
         w = self.w
         w.host['composer_slot'] = (-3280, w.host['y']+880, -2810, w.host['y']+908)
         w.set_view_mode('auto')
@@ -1997,18 +3151,25 @@ class HUDInteractionTests(unittest.TestCase):
             self.finish_animation()
             self.assertEqual(w.geometry(), strip)
             self.assertEqual(read_preferences(w.preferences_path)['view_mode'], 'auto')
-        def select_pin():
+        view_labels = []
+        def select_full():
             menu = QApplication.activePopupWidget()
-            action = next(a for a in menu.actions() if a.text() == '固定完整面板')
-            QTest.mouseClick(menu, Qt.LeftButton, pos=menu.actionGeometry(action).center())
+            views = next(a.menu() for a in menu.actions() if a.text() == '视图')
+            for action in views.actions():
+                if action.isSeparator():
+                    break
+                view_labels.append(action.text())
+                if action.text() == '常驻完整面板':
+                    action.trigger()
             menu.close()
         QTest.mouseClick(w, Qt.LeftButton, pos=w.rect().center())
         expanded = w.geometry()
         click_header()
         QTest.mouseClick(w, Qt.LeftButton, pos=w.rect().center())
-        QTimer.singleShot(0, select_pin)
+        QTimer.singleShot(0, select_full)
         QTest.mouseClick(w, Qt.RightButton, pos=QPoint(40, 20))
         self.finish_animation()
+        self.assertEqual(view_labels, ['输入栏统计条', '独立悬浮胶囊', '常驻精简速率卡', '常驻完整面板'])
         self.assertEqual(w.view_mode, 'expanded')
         self.assertEqual(w.geometry(), expanded)
         click_header()
@@ -2128,8 +3289,7 @@ class HUDInteractionTests(unittest.TestCase):
         self.finish_animation()
         def open_editor():
             menu = QApplication.activePopupWidget()
-            panel = next(a.menu() for a in menu.actions() if a.text() == '面板设置')
-            panel.actions()[-1].trigger()
+            next(a for a in menu.actions() if a.text() == '显示设置…').trigger()
             menu.close()
         QTimer.singleShot(0, open_editor)
         w._show_context_menu(w.geometry().center())
@@ -2207,11 +3367,12 @@ class HUDInteractionTests(unittest.TestCase):
         w = self.w
         def change_setting():
             menu = QApplication.activePopupWidget()
-            settings = next(action.menu() for action in menu.actions() if action.text() == '面板设置')
-            settings.actions()[0].trigger()
+            next(a for a in menu.actions() if a.text() == '显示设置…').trigger()
             menu.close()
         QTimer.singleShot(0, change_setting)
         w._show_context_menu(w.geometry().center())
+        QTest.mouseClick(w.display_dialog.hover_toggle, Qt.LeftButton)
+        w.display_dialog.accept()
         self.assertTrue(read_preferences(w.preferences_path)['hover_opens_panel'])
         w._set_hover(True, force=True)
         w._commit_hover_expand()

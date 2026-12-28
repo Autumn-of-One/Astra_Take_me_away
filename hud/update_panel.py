@@ -6,12 +6,14 @@ from threading import Thread
 from urllib.error import HTTPError
 
 from PySide6.QtCore import Qt, Signal, QTimer
-from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QHBoxLayout, QLabel,
+from PySide6.QtWidgets import (QApplication, QDialog, QFrame, QHBoxLayout, QLabel,
                                QProgressBar, QPushButton, QVBoxLayout)
 import release
+from skin_art import dialog_edge
+from qt_controls import apply_skin_controls, ChoiceBox, HelpDot, control_styles
 from hud_model import HUD_NAME
 from runtime import CAPTURE_FAILURES
-from skins import SKINS
+from skins import SKINS, SKIN_GROUPS
 from ui_language import LANGUAGES
 import updates
 
@@ -42,6 +44,7 @@ class Settings(QDialog):
         self.ui = hud.ui
         self.working = False
         self.checking = False
+        self.checking_beta = hud.beta_updates
         self.full_fallback = None
         self.next_check = 0
         self.setWindowTitle(HUD_NAME + ' · 设置与更新')
@@ -58,47 +61,12 @@ class Settings(QDialog):
         title_row.addWidget(title)
         title_row.addStretch()
         title_row.addWidget(version)
+        self.refresh = QPushButton('检查更新')
+        self.refresh.clicked.connect(self.check)
+        title_row.addWidget(self.refresh)
         body.addLayout(title_row)
-        row = QHBoxLayout()
-        row.addWidget(QLabel('浮窗主题'))
-        row.addStretch()
-        self.theme = QComboBox()
-        self.theme.setMinimumWidth(156)
-        for key, label in SKINS.items():
-            self.theme.addItem(label, key)
-        self.theme.activated.connect(lambda index: hud.set_skin(self.theme.itemData(index)))
-        row.addWidget(self.theme)
-        body.addLayout(row)
-        language_row = QHBoxLayout()
-        language_row.addWidget(QLabel('Language / 语言'))
-        language_row.addStretch()
-        self.language_box = QComboBox()
-        self.language_box.setMinimumWidth(156)
-        self.language_box.setAccessibleName('Language / 语言')
-        for code, name in LANGUAGES.items():
-            self.language_box.addItem(name, code)
-        self.language_box.activated.connect(lambda index: hud.set_language(self.language_box.itemData(index)))
-        language_row.addWidget(self.language_box)
-        body.addLayout(language_row)
-        capture_row = QHBoxLayout()
-        self.capture_title = QLabel()
-        self.capture_title.setObjectName('capture')
-        self.capture_title.setTextFormat(Qt.PlainText)
-        self.retry = QPushButton('重试采集')
-        self.retry.clicked.connect(self.retry_capture)
-        capture_row.addWidget(self.capture_title)
-        capture_row.addStretch()
-        capture_row.addWidget(self.retry)
-        body.addLayout(capture_row)
-        self.capture_help = QLabel()
-        self.capture_help.setWordWrap(True)
-        self.capture_help.setTextFormat(Qt.PlainText)
-        self.capture_help.setMaximumWidth(372)
-        body.addWidget(self.capture_help)
-        channel = QLabel('隔离测试频道' if release.TEST else f'GitHub  ·  {release.REPOSITORY}')
-        channel.setObjectName('hint')
-        body.addWidget(channel)
-        self.status = QLabel(f'启动时及每 {CHECK_SECONDS//60} 分钟检查一次稳定版' if getattr(hud, 'resident', False)
+        channel = '稳定版和内测版' if hud.beta_updates else '稳定版'
+        self.status = QLabel(f'启动时及每 {CHECK_SECONDS//60} 分钟检查一次{channel}' if getattr(hud, 'resident', False)
                              else '开发预览 · 自动安装仅适用于 Windows 安装版')
         self.status.setWordWrap(True)
         self.status.setTextFormat(Qt.PlainText)
@@ -110,15 +78,90 @@ class Settings(QDialog):
         self.progress.connect(self.bar.setValue)
         body.addWidget(self.bar)
         actions = QHBoxLayout()
-        self.refresh = QPushButton('检查更新')
-        self.refresh.clicked.connect(self.check)
-        actions.addWidget(self.refresh)
+        actions.addStretch()
         self.install = QPushButton('更新并重启')
         self.install.setObjectName('install')
         self.install.clicked.connect(self.upgrade)
         self.install.hide()
         actions.addWidget(self.install)
         body.addLayout(actions)
+        row = QHBoxLayout()
+        row.addWidget(QLabel('浮窗主题'))
+        row.addStretch()
+        self.theme = ChoiceBox()
+        self.theme.setMinimumWidth(196)
+        self.group_rows = {}
+        for title, keys in SKIN_GROUPS:
+            index = self.theme.count()
+            self.group_rows[index] = title
+            self.theme.addItem(self.ui(title))
+            header = self.theme.model().item(index)
+            header.setFlags(Qt.NoItemFlags)
+            font = header.font()
+            font.setBold(True)
+            header.setFont(font)
+            for key in keys:
+                self.theme.addItem(self.ui(SKINS[key]), key)
+        self.theme.setMaxVisibleItems(self.theme.count())
+        self.theme.activated.connect(lambda index: hud.set_skin(self.theme.itemData(index)))
+        row.addWidget(self.theme)
+        body.addLayout(row)
+        language_row = QHBoxLayout()
+        language_row.addWidget(QLabel('Language / 语言'))
+        language_row.addStretch()
+        self.language_box = ChoiceBox()
+        self.language_box.setMinimumWidth(156)
+        self.language_box.setAccessibleName('Language / 语言')
+        for code, name in LANGUAGES.items():
+            self.language_box.addItem(name, code)
+        self.language_box.activated.connect(lambda index: hud.set_language(self.language_box.itemData(index)))
+        language_row.addWidget(self.language_box)
+        body.addLayout(language_row)
+        beta_row = QHBoxLayout()
+        beta_row.addWidget(QLabel('内测计划'))
+        beta_row.addStretch()
+        self.beta = QPushButton()
+        self.beta.clicked.connect(self.confirm_beta)
+        beta_row.addWidget(self.beta)
+        body.addLayout(beta_row)
+        def divider():
+            rule = QFrame()
+            rule.setObjectName('rule')
+            rule.setFixedHeight(1)
+            body.addWidget(rule)
+
+        divider()
+        capture_row = QHBoxLayout()
+        self.capture_title = QLabel()
+        self.capture_title.setObjectName('capture')
+        self.capture_title.setTextFormat(Qt.PlainText)
+        self.retry = QPushButton('重试采集')
+        self.retry.clicked.connect(self.retry_capture)
+        self.capture_dot = QLabel('●')
+        self.capture_tip = HelpDot('', '说明')
+        capture_row.addWidget(self.capture_dot)
+        capture_row.addWidget(self.capture_title)
+        capture_row.addWidget(self.capture_tip)
+        capture_row.addStretch()
+        capture_row.addWidget(self.retry)
+        body.addLayout(capture_row)
+        self.capture_help = QLabel()
+        self.capture_help.setWordWrap(True)
+        self.capture_help.setTextFormat(Qt.PlainText)
+        self.capture_help.setMaximumWidth(372)
+        body.addWidget(self.capture_help)
+        divider()
+        channel = QLabel('隔离测试频道' if release.TEST else f'GitHub  ·  {release.REPOSITORY}')
+        channel.setObjectName('hint')
+
+        footer = QHBoxLayout()
+        footer.addWidget(channel)
+        footer.addStretch()
+        self.about = QPushButton('关于本插件 ↗')
+        self.about.setObjectName('link')
+        self.about.clicked.connect(lambda: self.hud._open_homepage())
+        footer.addWidget(self.about)
+        body.addLayout(footer)
         self.apply_theme()
         self.ui.apply(self)
         self.sync_language()
@@ -131,30 +174,81 @@ class Settings(QDialog):
             self.timer.start(30_000)
             QTimer.singleShot(1800, self, self.check_if_due)
 
+    def confirm_beta(self):
+        if self.working and not self.checking:
+            return
+        joining = not self.hud.beta_updates
+        dialog = QDialog(self if self.isVisible() else self.hud, Qt.Dialog | Qt.WindowStaysOnTopHint)
+        dialog.setWindowTitle(self.ui('参加内测' if joining else '退出内测'))
+        dialog.setStyleSheet(self.styleSheet())
+        body = QVBoxLayout(dialog)
+        body.setContentsMargins(22, 18, 22, 18)
+        body.setSpacing(12)
+        title = QLabel(self.ui('参加 Astra 内测？' if joining else '退出 Astra 内测？'))
+        title.setObjectName('name')
+        body.addWidget(title)
+        text = ('内测版更新更频繁，可能有更多错误或不稳定的功能。加入后会收到内测更新提醒，是否安装由你决定。可随时退出。'
+                if joining else '退出后只接收稳定版更新提醒。已安装的版本会保留，直到有更新的稳定版。')
+        message = QLabel(self.ui(text))
+        message.setWordWrap(True)
+        message.setFixedWidth(324)
+        body.addWidget(message)
+        buttons = QHBoxLayout()
+        buttons.addStretch()
+        cancel = QPushButton(self.ui('取消'))
+        confirm = QPushButton(self.ui('确认加入' if joining else '确认退出'))
+        cancel.setDefault(True)
+        confirm.setAutoDefault(False)
+        cancel.clicked.connect(dialog.reject)
+        confirm.clicked.connect(dialog.accept)
+        buttons.addWidget(cancel)
+        buttons.addWidget(confirm)
+        body.addLayout(buttons)
+        accepted = dialog.exec() == QDialog.Accepted
+        dialog.deleteLater()
+        if not accepted or self.hud.closed:
+            return
+        self.hud.beta_updates = joining
+        if not self.hud.save_preferences():
+            self.hud.beta_updates = not joining
+            self.ui.set(self.status, '无法保存内测设置，请检查文件权限。')
+            self.present()
+            return
+        self.sync_language()
+        self.hud.update_available = None
+        self.install.hide()
+        self.hud.draw()
+        if not self.working:
+            self.check()
+
     def sync_language(self):
+        self.ui.set(self.beta, '已加入内测' if self.hud.beta_updates else '参加内测')
+        self.beta.setToolTip(self.ui('点击退出内测' if self.hud.beta_updates else '点击了解内测计划'))
         self.language_box.setCurrentIndex(self.language_box.findData(self.hud.language))
-        for i, title in enumerate(SKINS.values()):
-            self.theme.setItemText(i, self.ui(title))
+        for i in range(self.theme.count()):
+            label = self.group_rows.get(i) or SKINS[self.theme.itemData(i)]
+            self.theme.setItemText(i, self.ui(label))
         self.adjustSize()
 
     def apply_theme(self):
         self.theme.setCurrentIndex(self.theme.findData(self.hud.skin))
         t = self.hud._active_theme()
-        ink = '#091b19' if t['dark'] else '#ffffff'
+        self._capture_theme = None
         self.setStyleSheet(f"""
-            QDialog {{background:{t['surface']}}}
+            QDialog {{background:{t['surface']};{dialog_edge(t)}}}
             QLabel, QPushButton, QComboBox, QAbstractItemView {{color:{t['fg']};font:13px 'Microsoft YaHei UI'}}
+            QFrame#rule {{background:{t['dim']};}}
             QLabel#name {{font:600 15px 'Segoe UI'; color:{t['fg']}}}
             QLabel#hint {{color:{t['muted']};font-size:12px}}
             QLabel#capture {{font-weight:600}}
             QPushButton, QComboBox, QAbstractItemView {{background:{t['tile']};border:1px solid {t['dim']};
                 border-radius:6px;padding:7px 12px}}
             QPushButton:hover, QComboBox:hover {{border-color:{t['accent']}}}
-            QPushButton#install {{background:{t['accent']};border-color:{t['accent']};color:{ink};font-weight:600}}
             QPushButton:disabled {{color:{t['faint']}}}
             QProgressBar {{border:0;background:{t['dim']};border-radius:3px}}
             QProgressBar::chunk {{background:{t['accent']};border-radius:3px}}
-        """)
+        """ + control_styles(t))
+        apply_skin_controls(self,t)
 
     def refresh_capture(self):
         diag = self.hud.capture_diagnostic
@@ -176,8 +270,16 @@ class Settings(QDialog):
             title, detail = '已连接 Codex', '切回 Codex 对话即可查看浮窗。点击输入栏的速率条可展开面板。'
         else:
             title, detail = '正在检测 Codex 窗口…', '检测完成后将自动连接。'
-        if (self.ui(title), self.ui(detail)) == (self.capture_title.text(), self.capture_help.text()):
+        theme = self.hud._active_theme()
+        tone = theme['warn'] if failed else theme['ok'] if state == 'connected' else theme['muted']
+        if (self._capture_theme, self.ui(title), self.ui(detail)) == (
+                tone, self.capture_title.text(), self.capture_help.text()):
             return
+        self._capture_theme = tone
+        self.capture_dot.setStyleSheet('color:' + tone)
+        self.capture_help.setVisible(failed)
+        self.capture_tip.setVisible(not failed)
+        self.capture_tip.explain(self.ui, detail)
         self.ui.set(self.capture_title, title)
         self.capture_title.setStyleSheet("color:" + self.hud._active_theme()['warn'] if failed else '')
         self.ui.set(self.capture_help, detail)
@@ -230,6 +332,9 @@ class Settings(QDialog):
             return
         self.working = True
         self.checking = item is None
+        beta = self.hud.beta_updates
+        self.checking_beta = beta
+        self.beta.setEnabled(self.checking)
         self.refresh.setEnabled(False)
         self.install.hide()
         self.bar.setValue(0)
@@ -242,7 +347,7 @@ class Settings(QDialog):
                 self.full_fallback = {k:v for k,v in item.items() if k != 'delta'}
                 item = dict(item['delta'], version=item['version'])
         else:
-            self.ui.set(self.status, '正在检查稳定版…')
+            self.ui.set(self.status, '正在检查稳定版和内测版…' if beta else '正在检查稳定版…')
 
         def progress(percent):
             if not self.hud.closed:
@@ -250,7 +355,7 @@ class Settings(QDialog):
 
         def work():
             try:
-                value = updates.download(item, progress) if item else updates.check()
+                value = updates.download(item, progress) if item else updates.check(beta=beta)
                 error = ''
             except (OSError, HTTPException, ValueError) as exc:
                 reason = str(exc) if isinstance(exc, (ValueError, HTTPError)) else '网络或文件不可用，请稍后重试'
@@ -276,6 +381,11 @@ class Settings(QDialog):
             return
         self.bar.hide()
         if self.checking:
+            # The user can switch channels while a background request is outstanding.
+            if self.checking_beta != self.hud.beta_updates:
+                self.working = self.checking = False
+                self.check()
+                return
             self.next_check = time.time() + (RETRY_SECONDS if error else CHECK_SECONDS)
             self.checking = False
         if error:
@@ -289,7 +399,16 @@ class Settings(QDialog):
                 self.hud.update_available = value
                 if self.hud.visible:
                     self.hud.draw()
-            summary = f"发现新版 v{value['version']} · 签名已验证" if value else '已是最新稳定版'
+            if value:
+                label = '发现内测版 v' if value.get('channel') == release.BETA_BRANCH else '发现新版 v'
+                summary = f"{label}{value['version']} · 签名已验证"
+            else:
+                if self.hud.beta_updates:
+                    summary = '暂无更新的稳定版或内测版'
+                elif release.BETA_VERSION.fullmatch(release.VERSION):
+                    summary = '暂无更高版本的稳定版'
+                else:
+                    summary = '已是最新稳定版'
             if value and 'size' in value:
                 summary += '\n' + download_label(value)
             self.ui.set(self.status, summary)
@@ -309,6 +428,7 @@ class Settings(QDialog):
         self.full_fallback = None
         self.working = False
         self.refresh.setEnabled(True)
+        self.beta.setEnabled(True)
         self.install.setVisible(bool(self.hud.update_available and getattr(self.hud, 'resident', False)))
         self.adjustSize()
 

@@ -13,7 +13,8 @@ import re
 import time
 from copy import deepcopy
 from heapq import nlargest
-from catalog import foreign_rollout_name
+from backports import zstd
+from catalog import foreign_rollout_name, open_rollout, plain_path
 from astra_watch import QUESTION_PATTERN, capture_answer, provider_id, turn_model
 from costs import price_identity
 from turn_stats import TurnClock, context_snapshot, model_rate
@@ -163,6 +164,63 @@ class TurnRecord:
         return getattr(self, name, default)
 
 
+# Inline media can recur in every compaction. Match only typed media fields, never
+# quoted text in a prompt or a tool's JSON arguments. Keep the item's array slot.
+_MEDIA_PREFIX = re.compile(
+    rb'"type"\s*:\s*"(?:input_|output_)?(image|audio)"\s*,\s*"\1_url"\s*:\s*"data:\1/[\w.+-]+;base64,'
+)
+_READ_CHUNK = 512 * 1024
+_INTERESTING_HEAD = re.compile(
+    rb'"(?:session_meta|event_msg|turn_context|token_usage_record|response_item|compacted)"'
+)
+
+
+def _read_record(stream, cancelled):
+    """Bound temporary memory on long JSONL lines and retain the original byte count."""
+    block = stream.readline(_READ_CHUNK)
+    size = len(block)
+    if size < 16384:
+        return block, size
+    parts = []
+    in_media = False
+    while block:
+        pos = 0
+        while True:
+            if in_media:
+                end = block.find(b'"', pos)
+                stop = len(block) if end < 0 else end
+                # Standard base64 is unescaped ASCII. Leave unusual encodings to json.loads.
+                if block.find(b'\\', pos, stop) < 0:
+                    pos = stop
+                    if end < 0:
+                        # An unterminated string must still be handed to the JSON error path.
+                        if block.endswith(b'\n'):
+                            pos -= 1
+                        break
+                in_media = False
+            match = _MEDIA_PREFIX.search(block, pos)
+            if not match:
+                break
+            parts.append(block[pos:match.end()])
+            pos = match.end()
+            in_media = True
+        if block.endswith(b'\n'):
+            parts.append(block[pos:])
+            break
+        if cancelled and cancelled():
+            return None, 0
+        # 类型和 data URL 可能分属两块。只重查尚未匹配的尾部，游标只计新读入的字节。
+        following = stream.readline(_READ_CHUNK)
+        if not following:
+            parts.append(block[pos:])
+            break
+        size += len(following)
+        split = len(block) if in_media else max(pos, len(block) - 128)
+        parts.append(block[pos:split])
+        block = block[split:] + following
+    return b''.join(parts), size
+
+
 def _trim_media(item):
     # 按位置保留图片占位，保证 content_item_kinds 仍与文字一一对应。
     for key in ('content', 'output'):
@@ -183,7 +241,7 @@ def _compact_payload(payload):
 
 
 class SessionTelemetry:
-    def __init__(self, path, session):
+    def __init__(self, path, session, *, track_context=True):
         self.path = Path(path) if not isinstance(path, (list, tuple)) else Path(path[0])
         self.paths = [Path(p) for p in path] if isinstance(path, (list, tuple)) else [self.path]
         self.session = session
@@ -224,6 +282,7 @@ class SessionTelemetry:
         self.request_checkpoint = None
         self.window_usage = self.window_at = None
         self.compactions = set()
+        self.track_context = track_context
         self.context_mix = ContextMix()
         self.mix_pending = False
         self._mix_jobs = None
@@ -310,10 +369,10 @@ class SessionTelemetry:
             self.price_revision += 1
         self.totals, self.snapshot_at, self.snapshot_source = total, at, source
 
-    def _rebuild(self):
-        replacement = SessionTelemetry(self.paths, self.session)
+    def _rebuild(self, *, defer_context=False, cancelled=None):
+        replacement = SessionTelemetry(self.paths, self.session, track_context=self.track_context)
         self.__dict__.update(replacement.__dict__)
-        return self.poll()
+        return self.poll(defer_context=defer_context, cancelled=cancelled)
 
     @property
     def outputs(self):
@@ -338,6 +397,8 @@ class SessionTelemetry:
         return state.reported_usage or (state.canonical if state.requests else state.fallback)
 
     def _mix_event(self, method, *args):
+        if not self.track_context:
+            return
         if self._mix_jobs is not None:
             self._mix_jobs.append((method, args))
         else:
@@ -373,57 +434,77 @@ class SessionTelemetry:
         unobserved_mirrors = set()
         if self.read_warning and self.read_warning.startswith('部分日志'):
             self.read_warning = None
-        for path in self.paths:
+        # 同一分段可能同时由历史索引和目录扫描发现。优先读取可追加的原文。
+        for base in dict.fromkeys(plain_path(path) for path in self.paths):
+            path = base
             key = str(path)
             try:
-                stat = path.stat()
+                try:
+                    stat = path.stat()
+                    if path.is_symlink():
+                        raise PermissionError('Linked rollout')
+                except FileNotFoundError:
+                    path = base.with_suffix('.jsonl.zst')
+                    if path.is_symlink():
+                        raise PermissionError('Linked archive')
+                    stat = path.stat()
+                    key = str(path)
                 size = stat.st_size
             except OSError as exc:
                 if (
                     isinstance(exc, FileNotFoundError)
-                    and key not in self.file_signatures
-                    and foreign_rollout_name(path, self.session)
+                    and str(base) not in self.file_signatures
+                    and str(path) not in self.file_signatures
+                    and foreign_rollout_name(base, self.session)
                 ):
-                    unobserved_mirrors.add(path)
+                    unobserved_mirrors.add(base)
                     continue
                 self.read_warning = '部分日志不可读 · 将自动重试'
                 continue
             available += 1
+            # 压缩与解压会改变字节坐标，不能在新流里复用上一个文件的偏移量。
+            alternate = base if path != base else base.with_suffix('.jsonl.zst')
+            if str(alternate) in self.file_signatures:
+                return self._rebuild(defer_context=defer_context, cancelled=cancelled)
             offset = self.offsets.get(key, 0)
             signature = (stat.st_ino, size, stat.st_mtime_ns)
             previous = self.file_signatures.get(key)
             if previous == signature:
                 continue
-            if size < offset or (
+            if (path.suffix == '.zst' and previous) or size < offset or (
                 previous
                 and (previous[0] != signature[0] or (previous[1] == size and previous[2] != signature[2]))
             ):
                 # A rewritten/truncated source requires rebuilding derived state, never adding it twice.
-                return self._rebuild()
+                return self._rebuild(defer_context=defer_context, cancelled=cancelled)
             state = self.file_states.setdefault(key, {'owner': None, 'turn': None, 'fork_at': None})
-            with path.open('rb') as stream:
-                stream.seek(offset)
+            first_row = len(pending)
+            previous_cutoff, segment_snapshots = cutoff, set()
+            with open_rollout(path) as stream:
+                if offset:
+                    stream.seek(offset)
                 pos = offset
                 while True:
                     if cancelled and cancelled():
                         return None
-                    line = stream.readline()
+                    try:
+                        line, consumed = _read_record(stream, cancelled)
+                        if line is None:
+                            return None
+                    except (EOFError, zstd.ZstdError):
+                        # 丢弃损坏分段的部分数据，不能把失败前读到的记录当作完整结果。
+                        del pending[first_row:]
+                        cutoff = previous_cutoff
+                        self.file_states.pop(key, None)
+                        self.read_warning = '部分日志不可读 · 将自动重试'
+                        available -= 1
+                        break
                     if not line or not line.endswith(b'\n'):
                         self.offsets[key] = pos
                         break
-                    pos += len(line)  # 二进制流按完整行推进，无需逐条查询系统文件位置。
+                    pos += consumed  # 游标按原始完整行推进，不按去掉媒体后的长度。
                     head = line[:260]
-                    if not any(
-                        t in head
-                        for t in (
-                            b'"session_meta"',
-                            b'"event_msg"',
-                            b'"turn_context"',
-                            b'"token_usage_record"',
-                            b'"response_item"',
-                            b'"compacted"',
-                        )
-                    ):
+                    if not _INTERESTING_HEAD.search(head):
                         continue
                     if b'"response_item"' in head and not (
                         b'"message"' in head
@@ -469,7 +550,7 @@ class SessionTelemetry:
                         continue
                     if at is not None and (not payload.get('thread_id') or payload['thread_id'] == self.session):
                         if typ == 'event_msg' and payload.get('type') == 'token_count' and payload.get('info'):
-                            snapshots.add(at)
+                            segment_snapshots.add(at)
                         elif typ == 'compacted' and (self.window_at is None or at > self.window_at):
                             cutoff = at if cutoff is None else max(at, cutoff)
                     if typ == 'turn_context':
@@ -478,14 +559,16 @@ class SessionTelemetry:
                     if payload.get('type') in ('task_started', 'turn_started'):
                         state['turn'] = payload.get('turn_id') or state['turn']
                     pending.append((at or 0, obj.get('ordinal') or 0, obj, state['turn']))
-            self.file_signatures[key] = signature
+            if key in self.file_states:
+                snapshots.update(segment_snapshots)
+                self.file_signatures[key] = signature
         if not available:
             raise FileNotFoundError('对话日志不存在或不可读')
         if unobserved_mirrors:
-            self.paths = [p for p in self.paths if p not in unobserved_mirrors]
+            self.paths = [p for p in self.paths if plain_path(p) not in unobserved_mirrors]
         if cutoff in snapshots:
             cutoff = self.context_mix.cutoff  # 同时间戳按 ordinal 处理
-        if defer_context and pending:
+        if self.track_context and defer_context and pending:
             self._mix_jobs = []
         pending.sort(key=lambda r: (r[0], r[1]))
         for index, (at, _, obj, turn) in enumerate(pending):
@@ -563,9 +646,19 @@ class SessionTelemetry:
 
     def _on_compacted(self, p, at):
         if at is not None:
+            new_boundary = at not in self.compactions and (
+                self.context_mix.cutoff is None or at > self.context_mix.cutoff
+            )
             self.compactions.add(at)
             if self.window_at is None or at > self.window_at:
-                self._mix_event(ContextMix.compact, at, p.get('replacement_history'))
+                history = p.get('replacement_history')
+                # Only a replacement with its own tool definitions supersedes all prior
+                # classification work. Billing, timing and turn history were consumed separately.
+                if new_boundary and self._mix_jobs and isinstance(history, list) and any(
+                    isinstance(item, dict) and item.get('type') == 'additional_tools' for item in history
+                ):
+                    self._mix_jobs.clear()
+                self._mix_event(ContextMix.compact, at, history)
                 self.window_usage, self.window_at = None, at
         return
 

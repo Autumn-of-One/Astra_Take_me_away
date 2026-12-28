@@ -4,9 +4,11 @@ import json
 import os
 import re
 from contextlib import closing
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import sqlite3
+import stat
 import time
+from backports import zstd
 from routing import UUID, normalized
 
 
@@ -37,7 +39,7 @@ class CatalogRefresh:
     def segments(self, ident, known):
         # 索引建立后只查已有分段所在目录、当天目录和归档入口。
         if not self.indexed or not known:
-            return list(rollout_paths(self.home, ident))
+            return list(rollout_paths(self.home, ident, compressed=True))
         directories = {Path(p).parent for p in known}
         directories.update(
             (
@@ -48,8 +50,8 @@ class CatalogRefresh:
         )
         paths = []
         for folder in directories:
-            for path in folder.glob(f'*{ident}*.jsonl'):
-                if rollout_owner(path) == ident and (local := local_rollout(self.home, str(path))):
+            for path in folder.glob(f'*{ident}*.jsonl*'):
+                if (local := local_rollout(self.home, str(path), compressed=True)) and rollout_owner(path) == ident:
                     paths.append(local)
         return paths
 
@@ -87,14 +89,20 @@ def _strip_win_verbatim(value):
     return value
 
 
-def local_rollout(home, value, *, roots=None):
+def local_rollout(home, value, *, roots=None, compressed=False):
     if not value:
         return None
     try:
         if roots is None:
             roots = [(home / folder).resolve() for folder in ('sessions', 'archived_sessions')]
         p = Path(_strip_win_verbatim(value)).resolve()
+        if compressed and p.name.endswith('.jsonl.zst'):
+            p = p.with_suffix('')
         if p.suffix == '.jsonl' and any(p.is_relative_to(root) for root in roots):
+            if compressed and not p.is_file():
+                archive = p.with_suffix('.jsonl.zst')
+                if archive.is_file() and not archive.is_symlink():
+                    return str(archive)
             return str(p)
     except (OSError, ValueError):
         pass
@@ -104,47 +112,77 @@ def local_rollout(home, value, *, roots=None):
 _ROLLOUT_ID = re.compile(r'(?:^|-)([0-9a-fA-F-]{36})(?:_.*)?$')
 
 
+def plain_path(path):
+    return path.with_suffix('') if path.name.endswith('.jsonl.zst') else path
+
+
+def open_rollout(path):
+    # 保持原始文件只读。ZstdFile 支持多帧流，按行解码，不产生明文副本。
+    return zstd.open(path, 'rb') if path.suffix == '.zst' else path.open('rb', buffering=512 * 1024)
+
+
 def rollout_owner(path):
-    match = _ROLLOUT_ID.search(path.stem)
+    match = _ROLLOUT_ID.search(plain_path(path).stem)
     if match and UUID.fullmatch(match[1]):
         return match[1].lower()
     # 非标准文件名只读首行。绝不根据最后修改时间推断当前对话。
     try:
-        with path.open('rb') as stream:
+        with open_rollout(path) as stream:
             first = json.loads(stream.readline(1024 * 1024))
         if isinstance(first, dict) and first.get('type') == 'session_meta':
             ident = first['payload']['id']
             if isinstance(ident, str) and UUID.fullmatch(ident):
                 return ident
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, ValueError, KeyError, TypeError, EOFError, zstd.ZstdError):
         pass
     return None
 
 
-def rollout_paths(home, ident=None):
+def _session_directory(entry, root):
+    # Windows 的目录联接不一定是符号链接。只在遇到重解析点时核对目标目录。
+    if os.name == 'nt':
+        attrs = entry.stat(follow_symlinks=False).st_file_attributes
+        if attrs & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            return Path(entry.path).resolve().is_relative_to(root.resolve())
+    return True
+
+
+def rollout_entries(home, *, compressed=False):
+    suffixes = ('.jsonl', '.jsonl.zst') if compressed else ('.jsonl',)
     for folder in ('sessions', 'archived_sessions'):
         root = home / folder
-        for directory, children, names in os.walk(root):
-            # Do not follow directory junctions out of the session tree.
-            if os.name == 'nt':
-                children[:] = [
-                    name
-                    for name in children
-                    if not os.path.islink(os.path.join(directory, name))
-                    and Path(directory, name).resolve().is_relative_to(root.resolve())
-                ]
-            for name in names:
-                if not name.endswith('.jsonl') or (ident and ident not in name):
-                    continue
-                path = Path(directory) / name
-                if path.is_symlink() or (ident and rollout_owner(path) != ident):
-                    continue
-                yield str(path)
+        pending = [root]
+        while pending:
+            directory = pending.pop()
+            children = []
+            try:
+                with os.scandir(directory) as entries:
+                    for entry in entries:
+                        try:
+                            if entry.is_symlink():
+                                continue
+                            if entry.is_dir(follow_symlinks=False):
+                                if _session_directory(entry, root):
+                                    children.append(entry.path)
+                            elif entry.name.endswith(suffixes) and entry.is_file(follow_symlinks=False):
+                                yield entry
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+            pending.extend(reversed(children))
+
+
+def rollout_paths(home, ident=None, *, compressed=False):
+    for entry in rollout_entries(home, compressed=compressed):
+        if ident and (ident not in entry.name or rollout_owner(Path(entry.path)) != ident):
+            continue
+        yield entry.path
 
 
 def rollout_index(home):
     grouped = {}
-    for filename in rollout_paths(home):
+    for filename in rollout_paths(home, compressed=True):
         ident = rollout_owner(Path(filename))
         if ident:
             item = grouped.setdefault(ident, dict(id=ident, files=[], name=ident[:18]))
@@ -153,7 +191,7 @@ def rollout_index(home):
 
 
 def foreign_rollout_name(path, thread_id):
-    stem = path.stem
+    stem = plain_path(path).stem
     suffix = stem[-36:]
     if not (
         isinstance(thread_id, str)
@@ -253,17 +291,27 @@ def read_catalog(home, existing=(), *, index_titles=None):
                 if not {'id', 'title', 'rollout_path'}.issubset(cols):
                     continue
                 anchor = 'first_user_message' if 'first_user_message' in cols else "''"
-                for ident, title, path, first in conn.execute(
-                    'SELECT id,title,rollout_path,' + anchor + ' FROM threads'
+                name = 'name' if 'name' in cols else "''"
+                cwd = 'cwd' if 'cwd' in cols else "''"
+                for ident, title, path, first, alias, folder in conn.execute(
+                    f'SELECT id,title,rollout_path,{anchor},{name},{cwd} FROM threads'
                 ):
+                    if not isinstance(ident, str) or not UUID.fullmatch(ident):
+                        continue
+                    if isinstance(alias, str) and alias.strip():
+                        put(ident, alias)
+                        title = title or alias
+                    if isinstance(folder, str) and folder:
+                        put(ident, None)
+                        items[ident]['project'] = PureWindowsPath(folder).name
                     # 已收录的绝对路径无需每轮再打开句柄解析。新增或变更路径仍检查目录边界。
                     known = items.get(ident, {}).get('files', ())
                     raw = _strip_win_verbatim(path)
-                    if raw in known or (isinstance(raw, str) and known and
+                    if raw in known or (isinstance(raw, str) and raw+'.zst' in known) or (isinstance(raw, str) and known and
                                         os.path.normcase(raw) in map(os.path.normcase, known)):
                         put(ident, title, anchor=first)
                     else:
-                        put(ident, title, local_rollout(home, path, roots=roots), first)
+                        put(ident, title, local_rollout(home, path, roots=roots, compressed=True), first)
             break
         except (OSError, sqlite3.Error):
             continue

@@ -5,7 +5,7 @@
 
 # Astra Take Me Away
 
-**Windows x64** · Codex Desktop · v1.3.0
+**Windows x64** · Codex Desktop · v1.4.0
 
 ---
 
@@ -46,7 +46,7 @@
 
 #### 精选主题
 
-以下是新版主题预览，使用演示数据和宣传背景插画。可用主题以[已发布版本](https://github.com/zhaotingding/Astra_Take_me_away/releases/latest)为准。
+右键浮窗选择 **外观主题**，或点击主题图标快速轮换。新装和首次从旧版升级时默认使用海洋世界，后续升级保留你的选择。下方动图使用演示数据，背景插画仅用于展示。
 
 **海洋世界**　气泡从浮窗两侧升起。读数为 **57.8 tok/s** 时，5 是小丑鱼，7 是鲨鱼，8 是章鱼。冲浪手标记最新速率，生成加速时鲨鱼现身。水族箱显示上下文构成，小海龟沿潮汐环倒计时。
 
@@ -64,9 +64,18 @@
 
 ![蒸汽时代动图，黑铁滚轮转动后显示速率，记录笔沿棉纸曲线移动](docs/images/astra-feature-industrial-zh.webp)
 
+<details>
+<summary>对比全部九款主题</summary>
+
+标注「打磨中」的主题也可以使用。自适应反色单列。
+
+![海洋世界、星空典藏、森林像素、蒸汽时代、曜石琉璃、霓虹战术、凝霜浅雾、奶油暖纸、波普贴纸](docs/images/astra-themes-zh.png)
+
+</details>
+
 #### 四种视图
 
-右键浮窗 → **视图模式**，可随时切换四种尺寸与六套外观主题。以下均为演示数据。
+右键浮窗 → **视图**，切换完整面板、精简速率卡、独立悬浮胶囊或输入栏统计条。
 
 ![完整面板、精简速率卡、独立悬浮胶囊和输入栏统计条](https://cdn.jsdelivr.net/gh/zhaotingding/Astra_Take_me_away@a0bf6b6/docs/images/astra-views-zh.png)
 
@@ -78,21 +87,21 @@
 
 #### 面板自定义
 
-点浮窗右上角 **齿轮 → 面板设置 → 自定义显示与额度提示词…**，勾选显示模块、切换速率曲线主题色或修改五档额度提示词。设置自动保存，升级后保留。
+点浮窗右上角 **齿轮 → 显示设置…**，勾选显示模块、切换速率曲线主题色或修改五档额度提示词。设置自动保存，升级后保留。
 
 ![面板自定义演示：右侧浮窗与胶囊随左侧面板设置实时变化](https://cdn.jsdelivr.net/gh/zhaotingding/Astra_Take_me_away@a0bf6b6/docs/images/astra-customize-zh.gif)
 
 #### 模型指纹
 
-在完整面板顶部卡片右下角点击 **数字指纹 ›**（点击卡片左侧灯泡可直接进入配置，收起为小窗时可单击展开或右键选择 **数字指纹与配置…**），即可弹出模型指纹页：在 **Dubias** 回看抽检记录与三组数字样本，切换到 **[ModelBank](使用说明.md#modelbank-交叉复测)** 对照同一批回复的双库评分，或切到 **指纹配置** 调整与关闭自动抽检。
+在完整面板顶部卡片右下角点击 **数字指纹 ›**（点击卡片左侧灯泡可直接进入配置，收起为小窗时可单击展开或右键选择 **模型指纹…**），即可弹出模型指纹页：在 **Dubias** 回看抽检记录与三组数字样本，切换到 **[ModelBank](使用说明.md#modelbank-交叉复测)** 对照同一批回复的双库评分，在 **抽检设置** 调整自动抽检，或展开该页底部的 **逐轮核对** 查看对话记录。
 
 ![模型指纹演示：从主浮窗点击「数字指纹 ›」打开指纹页、对照 ModelBank 双库评分与配置自动抽检](https://cdn.jsdelivr.net/gh/zhaotingding/Astra_Take_me_away@a0bf6b6/docs/images/astra-fingerprint-zh.gif)
 
 ### 注意事项
 
-- **自动抽检默认开启且消耗额度**：[自动抽检](使用说明.md#自动抽检)默认覆盖每日首轮、新对话首轮及 20% 随机轮次。每次触发会消耗订阅额度或产生 API 费用（含被拒换语言补测与存疑/不一致时的 ModelBank 原题复核，单次触发最多 12 次请求，绝不发送聊天正文）。若只需免费查看速度与额度统计，请点浮窗顶部 **数字指纹 › → 指纹配置 → 全部关闭**。
+- **自动抽检默认开启且消耗额度**：[自动抽检](使用说明.md#自动抽检)默认覆盖每日首轮、新对话首轮及 20% 随机轮次。每次触发会消耗订阅额度或产生 API 费用（含被拒换语言补测与存疑/不一致时的 ModelBank 原题复核，单次触发最多 12 次请求，绝不发送聊天正文）。若只需免费查看速度与额度统计，请点浮窗顶部 **数字指纹 › → 抽检设置 → 全部关闭**。
 - **额度守护默认关闭**：开启任一周期后，额度重置时自动发送 `HELLO` 或执行独立抽检同样会消耗额度；停用时将两个周期设回「关闭」并保存即可。
-- **ModelBank 检测环境**：一键取题与双库对照需本机已安装 Microsoft Edge 或 Google Chrome。抽检默认跟随当前对话模型，也可在「指纹配置」固定目标型号；自动复核可在「指纹配置」单独关闭。
+- **ModelBank 检测环境**：一键取题与双库对照需本机已安装 Microsoft Edge 或 Google Chrome。抽检默认跟随对话模型，推理强度默认为中档。在「抽检设置」可固定型号、调整抽检强度或关闭自动复核。
 - **指纹判定边界**：数字指纹排名仅反映独立采样在候选库内的相对相似度，仅供参考，无法证明后台实际服务当前对话的模型身份或推理算力。
 
 ### 转载与署名
@@ -145,7 +154,7 @@ Open the [latest release page](https://github.com/zhaotingding/Astra_Take_me_awa
 
 #### Featured themes
 
-These upcoming themes use demo data and illustrated backdrops. See the [latest release](https://github.com/zhaotingding/Astra_Take_me_away/releases/latest) for currently available themes.
+Right-click the HUD and choose **Theme**, or click the theme icon to cycle through the options. New installs and the first update from an older build start in Ocean. Later updates keep your choice. The animations below use demo data. The illustrated backdrops are for the preview only.
 
 **Ocean** — Bubbles rise along the edges of the HUD. At **57.8 tok/s**, a clownfish forms the 5, a shark the 7, and an octopus the 8. A shark joins the surfer on the chart as generation speeds up. The aquarium shows what fills your context window, and a turtle circles each reset timer.
 
@@ -163,9 +172,18 @@ These upcoming themes use demo data and illustrated backdrops. See the [latest r
 
 ![Steam Age animation with spinning speed drums and a recording pen tracing the last ten turns](docs/images/astra-feature-industrial-en.webp)
 
+<details>
+<summary>Compare all nine themes</summary>
+
+Themes marked **WIP** are also available to try. Adaptive contrast is listed separately.
+
+![Ocean, Deep Cosmos, Forest Pixel, Steam Age, Obsidian, Cyber HUD, Frost, Cream Paper, Pop Sticker](docs/images/astra-themes-en.png)
+
+</details>
+
 #### Four views
 
-Right-click the HUD → **View mode** to switch between four sizes and six built-in themes anytime. All screenshots below display demo data.
+Right-click the HUD and choose **View** to switch between the full panel, compact card, floating pill and input strip.
 
 ![Full panel, Compact card, Floating pill, and Input strip in English UI](https://cdn.jsdelivr.net/gh/zhaotingding/Astra_Take_me_away@a0bf6b6/docs/images/astra-views-en.png)
 
@@ -177,13 +195,13 @@ Click **Guard** in the HUD quota section, set an automatic post-reset action ind
 
 #### Panel Customization
 
-Click the top-right **Gear → Panel settings → Customize panels and quota hints…** to show or hide modules, change the speed chart accent color, or edit the five quota pace messages. Settings save automatically and persist across updates.
+Click the top-right **Gear → Display settings…** to show or hide modules, change the speed chart accent color, or edit the five quota pace messages. Settings save automatically and persist across updates.
 
 ![Panel customization walkthrough in English UI: live HUD and floating pill updating alongside Panel settings](https://cdn.jsdelivr.net/gh/zhaotingding/Astra_Take_me_away@a0bf6b6/docs/images/astra-customize-en.gif)
 
 #### Model Fingerprints
 
-Click **Probes ›** at the bottom-right of the top card on the full HUD (clicking the bulb on the left jumps straight to settings; when collapsed, click to expand or right-click and select **Fingerprints and settings…**) to open the **Fingerprints** window: inspect **Dubias** probe history and the three number samples, switch to **ModelBank** to compare dual-library scores on the same batch, or open **Probe settings** to configure or turn off automatic probes.
+Click **Probes ›** at the bottom-right of the top card on the full HUD (clicking the bulb on the left jumps straight to settings; when collapsed, click to expand or right-click and select **Fingerprints…**) to open the **Fingerprints** window: inspect **Dubias** probe history and the three number samples, switch to **ModelBank** to compare dual-library scores on the same batch, configure automatic probes in **Probe settings**, or expand **Turn audit** at the bottom of **Probe settings** to inspect requests.
 
 ![Model Fingerprints walkthrough in English UI: clicking Probes on the main HUD, comparing Dubias and ModelBank, and configuring Probe settings](https://cdn.jsdelivr.net/gh/zhaotingding/Astra_Take_me_away@a0bf6b6/docs/images/astra-fingerprint-en.gif)
 
@@ -191,7 +209,7 @@ Click **Probes ›** at the bottom-right of the top card on the full HUD (clicki
 
 - **Automatic probes are on by default and consume quota**: Automatic probes trigger on the first message of each local day, the first turn of new chats, and a 20% random chance per turn. Each trigger uses subscription quota or API credits for up to 12 requests (including language retries for rejected prompts and an automatic ModelBank recheck when Dubias results are uncertain or mismatched; your chat text is never sent). For free speed and quota monitoring only, click **Probes › → Probe settings → Turn all off**.
 - **Quota Guard is off by default**: Once enabled for a reset window, sending `HELLO` or running a standalone probe after a reset also consumes quota. To stop it, set both windows back to **Off** and click **Save**.
-- **ModelBank browser requirement**: One-click ModelBank prompt fetching and dual-library scoring require Microsoft Edge or Google Chrome on Windows. Probes follow the active chat model by default unless pinned in **Probe settings**; automatic ModelBank rechecks can also be toggled off there.
+- **ModelBank browser requirement**: One-click ModelBank prompt fetching and dual-library scoring require Microsoft Edge or Google Chrome on Windows. Probes default to the active chat model with Medium effort. In **Probe settings**, pin a model, adjust effort, or turn off automatic ModelBank rechecks.
 - **Scope of fingerprint rankings**: Fingerprint rankings only measure relative similarity against candidate profiles on standalone samples. They are for reference only and cannot prove which backend model or compute tier served your chat.
 
 ### Attribution & License

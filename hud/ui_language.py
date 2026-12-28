@@ -3,7 +3,7 @@ import re
 from functools import lru_cache
 
 from PySide6.QtCore import QLocale
-from PySide6.QtWidgets import QLabel, QPushButton, QLineEdit, QPlainTextEdit, QTreeWidget, QWidget
+from PySide6.QtWidgets import QCheckBox, QLabel, QPushButton, QLineEdit, QPlainTextEdit, QTreeWidget, QWidget
 
 
 LANGUAGES = {'system': '跟随系统 / System', 'zh': '简体中文', 'en': 'English'}
@@ -20,6 +20,8 @@ def english(text):
         return text
     if text in EN:
         return EN[text]
+    if '\n' in text:
+        return '\n'.join(english(line) for line in text.split('\n'))
     if not re.search(r'[\u3400-\u9fff]', text):
         return text
     text = re.sub(r'第 (\d+) 题 · (\d+) 个数字', r'Prompt \1 · \2 numbers', text)
@@ -35,7 +37,7 @@ def english(text):
     text = re.sub(r'(\d+) (秒|分钟|小时|天)(?!\w)', lambda m: m[1]+EN[m[2]], text)
     text = re.sub(r'(\d+) 个(?=\s|$)', r'\1', text)
     text = re.sub(r'(\d+) 条(?=\s|$)', r'\1', text)
-    text = re.sub(r'压缩记录 (\d+) 次', r'Compactions: \1', text)
+    text = re.sub(r'压缩(?:记录)? (\d+) 次', r'Compactions: \1', text)
     text = re.sub(r'^压缩(\d+)次：', lambda m: m[1] + (' compaction: ' if m[1] == '1' else ' compactions: '), text)
     text = re.sub(r'每次命中会向 (.+?) 并发请求 (\d+) 次。', r'Each trigger sends \2 parallel requests to \1. ', text)
     return _phrases().sub(lambda m: EN[m[0]], text)
@@ -61,6 +63,8 @@ class Language:
     def set(self, widget, text):
         widget.setProperty('uiText', text)
         widget.setText(self(text))
+        if widget.property("collapseEmpty"):
+            widget.setVisible(bool(text))
 
     def apply(self, root):
         """Bind static controls once and retranslate open dialogs without rebuilding them."""
@@ -68,7 +72,7 @@ class Language:
             props = ['toolTip', 'accessibleName']
             if widget is root:
                 props.append('windowTitle')
-            if isinstance(widget, (QLabel, QPushButton)):
+            if isinstance(widget, (QLabel, QPushButton, QCheckBox)):
                 props.append('text')
             if isinstance(widget, (QLineEdit, QPlainTextEdit)):
                 props.append('placeholderText')
@@ -91,12 +95,106 @@ class Language:
 
 
 EN = {
-    "跟随系统": "System",
-    "磨砂暗夜": "Midnight",
+    "未匹配到本地日志，请检查会话来源": "No matching local log. Check the chat source.",
+    "历史快照": "Past snapshot",
+    "时间未知": "Time unknown",
+    "Durable 对话": "Durable chat",
+    "只读会话": "Read-only chat",
+    "Durable 对话 · 暂无本地用量数据": "Durable chat · No local usage data",
+    "多个来源待确认 · 请选对话": "Multiple sources · Choose a chat",
+    "暂无用量": "No usage",
+    "导入快照…": "Import snapshot…",
+    "导入 Durable 会话的只读 JSON 摘要，不会发起请求。": "Open a read-only Durable JSON snapshot. No requests.",
+    "搜索标题、项目或 ID…": "Search title, project or ID…",
+    "快照不可用，请选择 256 KiB 以内的 Durable JSON 文件。": "Cannot load snapshot. Choose a Durable JSON file up to 256 KiB.",
+    "已载入只读快照 · 不包含实时用量": "Read-only snapshot loaded · No live usage",
+    "本地对话可固定，Durable 仅查看摘要。": "Pin a local chat or inspect a read-only Durable summary.",
+    "Durable · 只读": "Durable · Read only",
+    "暂无匹配 · 可导入 Durable 快照": "No matches · Import a Durable snapshot",
+    "仅会话信息，无本地用量，不能计算速率或费用。": "Metadata only. No local usage to calculate speed or cost.",
+    "随机": "Random",
+    "工具": "Tools",
+    "模型": "Model",
+    "绿色": "Green",
+    "可能额外消耗额度": "May use extra quota",
+    "渲染中": "Rendering",
+    "渲染动画颜色": "Output animation",
+    "回答文字正在增加，显示最近一次测速。": "Reply text is growing. Showing the last measured rate.",
+    "等待用量更新，保留最近一次测速。": "Waiting for usage. Showing the last measured rate.",
+    "说明": "Help",
+    "显示设置…": "Display settings…",
+    "显示设置": "Display settings",
+    "显示": "Display",
+    "外观": "Appearance",
+    "视图": "View",
+    "设置与更新 · v": "Settings & updates · v",
+    "关于本插件 ↗": "About Astra ↗",
+    "模型指纹…": "Fingerprints…",
+    "重新读取对话": "Reload chat",
+    "刷新额度": "Refresh quota",
+    "输入栏与胶囊": "Input strip and pill",
+    "抽检设置": "Probe settings",
+    "抽检目标": "Probe target",
+    "当前目标": "Current target",
+    "查看记录 ›": "View history ›",
+    "自动触发": "Automatic triggers",
+    "新对话首轮": "New chats",
+    "复核可能额外消耗额度或 API 费用": "Rechecks may use extra quota or API credits",
+    "自动发送会消耗额度。": "Automatic messages use quota.",
+    "线稿": "Outline",
+    "输入栏统计条和独立悬浮胶囊共用。": "Shared by the input strip and floating pill.",
+    "每轮独立抽签，工具调用和重试不另算。默认 20%。": "Each turn is sampled independently. Tools and retries do not count. Default 20%.",
+    "选择对话后固定，按 Esc 关闭。": "Select a chat to pin it. Press Esc to close.",
+    "启动自动抽检会消耗额度或 API 费用。": "Automatic probes use quota or API credits.",
+    "计算示例": "Example",
+    "输出 600 Token · 整轮 30 秒 · 工具等待 10 秒": "600 tokens · 30 s total · 10 s waiting for tools",
+    "模型均速    600 ÷ (30 − 10) = 30 tok/s": "Model speed    600 ÷ (30 − 10) = 30 tok/s",
+    "综合吞吐    600 ÷ 30 = 20 tok/s": "Throughput    600 ÷ 30 = 20 tok/s",
+    "显示模块": "Modules",
+    "测速": "Speed",
+    "外观与动画": "Appearance",
+    "提醒": "Alerts",
+    "颜色": "Colors",
+    "扣除可识别的工具等待，适合观察生成速度。": "Excludes known tool waits to show generation speed.",
+    "包含工具等待，按整轮时间计算。": "Uses the whole turn, including time spent waiting for tools.",
+    "等待三组回复超时，未追加请求。": "Timed out waiting for replies. No additional requests.",
+    "海洋世界": "Ocean",
+    "星空典藏": "Deep Cosmos",
+    "精选主题": "Featured themes",
+    "其他主题": "Other themes",
+    "打磨中": "WIP",
+    "森林插画": "Forest art",
+    "经典绿点阵": "Classic pixels",
+    "森林动效": "Forest motion",
+    "宇宙动效": "Cosmos motion",
+    "边缘动效": "Edge effects",
+    "星座连线": "Constellation",
+    "仙后座": "Cassiopeia",
+    "北斗七星": "Big Dipper",
+    "沿星座连线长度显示剩余额度": "Remaining quota by constellation path length",
+    "数字样式": "Digit style",
+    "海洋生物": "Sea life",
+    "简洁": "Plain",
+    "海洋动效": "Ocean motion",
+    "潮汐环每格": "Each tide segment",
+    "自动模式": "Automatic",
+    "深色主题": "Dark themes",
+    "浅色主题": "Light themes",
+    "曜石琉璃": "Obsidian",
+    "霓虹战术": "Cyber HUD",
+    "蒸汽时代": "Steam Age",
+    "机械动效": "Mechanical motion",
+    "滚轮滑动": "Rolling digits",
+    "波普贴纸": "Pop Sticker",
     "凝霜浅雾": "Frost",
-    "透明反色": "Adaptive",
-    "奶油暖纸": "Cream",
-    "森林像素": "Forest",
+    "自适应反色": "Adaptive",
+    "恢复默认颜色": "Default color",
+    "颜色选择": "Choose color",
+    "自定义颜色": "Custom color",
+    "主题默认": "Theme default",
+    "仅改变独立抽检的强度，对话设置保持不变。": "Only affects independent probes. Chat settings are unchanged.",
+    "奶油暖纸": "Cream Paper",
+    "森林像素": "Forest Pixel",
     "输入栏统计条": "Input strip",
     "独立悬浮胶囊": "Floating pill",
     "常驻精简速率卡": "Compact card",
@@ -111,11 +209,27 @@ EN = {
     "切换或跟随对话…": "Choose or follow a chat…",
     "重新读取当前对话数据": "Reload current chat",
     "数字指纹与配置…": "Fingerprints and settings…",
-    "固定完整面板": "Pin full panel",
     "面板设置": "Panel settings",
     "悬停打开详情面板": "Expand on hover",
     "自定义显示与额度提示词…": "Customize panels and quota hints…",
     "视图模式": "View mode",
+    "内测计划": "Beta program",
+    "参加内测": "Join beta",
+    "已加入内测": "Enrolled in beta",
+    "退出内测": "Leave beta",
+    "参加 Astra 内测？": "Join the Astra beta?",
+    "退出 Astra 内测？": "Leave the Astra beta?",
+    "内测版更新更频繁，可能有更多错误或不稳定的功能。加入后会收到内测更新提醒，是否安装由你决定。可随时退出。": "Beta builds arrive more often and may have more bugs or unstable features. You’ll get update notifications and can choose whether to install. You can leave at any time.",
+    "退出后只接收稳定版更新提醒。已安装的版本会保留，直到有更新的稳定版。": "You’ll only get stable updates. Your installed version stays in place until a newer stable build is available.",
+    "确认加入": "Join beta",
+    "确认退出": "Leave beta",
+    "点击退出内测": "Click to leave the beta",
+    "点击了解内测计划": "Learn about the beta",
+    "无法保存内测设置，请检查文件权限。": "Could not save your beta setting. Check file permissions.",
+    "正在检查稳定版和内测版…": "Checking stable and beta releases…",
+    "启动时及每 10 分钟检查一次稳定版和内测版": "Checks stable and beta releases at startup and every 10 minutes",
+    "发现内测版 v": "Beta available: v",
+    "暂无更新的稳定版或内测版": "No newer stable or beta version available",
     "检查更新": "Check for updates",
     "关于本插件": "About Astra",
     "外观主题": "Theme",
@@ -134,7 +248,6 @@ EN = {
     "默认": "Default",
     "切换主题（当前：": "Change theme (",
     "设置（也可右键打开）": "Settings (or right-click)",
-    "取消固定并收起": "Unpin and collapse",
     "收起到小浮窗": "Collapse",
     "上下拖动调整显示模块 · 双击显示全部已选模块": "Drag to resize. Double-click to show all selected modules.",
     "拖动等比缩放（也可 Ctrl+滚轮）": "Drag to zoom, or use Ctrl + mouse wheel",
@@ -211,7 +324,7 @@ EN = {
     "峰值": "Peak",
     "等待所选模块的数据": "Waiting for data",
     "预览": "Demo",
-    "暂无结果": "No result",
+    "暂无结果": "No probe yet",
     "模型指纹": "Fingerprints",
     "等待模型记录": "Waiting for model",
     "模型待核对": "Check model",
@@ -231,7 +344,7 @@ EN = {
     "≈ 为首个可观测模型事件估算，完成后优先用官方记录": "≈ uses the first observed model event. The final reading uses recorded time to first token.",
     "缓存命中": "Cache hit",
     "本轮用时": "This turn",
-    "模型用时": "Model",
+    "模型用时": "Model time",
     "工具用时": "Tools",
     "均时取近 10 轮有效样本 · 模型用时≈本轮减工具（含网络等待）· 并行工具按重叠时间去重": "Average of up to 10 valid turns. Model time includes network waits. Overlapping tool calls count once.",
     "额度守护": "Guard",
@@ -250,7 +363,7 @@ EN = {
     "差值": "Gap",
     "个百分点": "pp",
     "后重置": " left",
-    "AntTrail · 蚁径  —  查看 Skill 自加载介绍": "AntTrail · Learn how skills load automatically",
+    "AntTrail · 蚁径  —  点击查看简介": "AntTrail · Click for an overview",
     "费用估算 · 美元": "Est. cost · USD",
     "收起费用明细": "Hide cost details",
     "展开费用明细": "Show cost details",
@@ -308,7 +421,7 @@ EN = {
     "实时速度": "Live speed",
     "用时统计": "Timing",
     "上下文": "Context",
-    "费用估算": "Cost",
+    "费用估算": "Est. cost",
     "模型判定": "Verdict",
     "额度提示": "Quota hint",
     "本轮状态": "Status",
@@ -327,7 +440,7 @@ EN = {
     "等待落盘": "Pending",
     "速度未知": "No data",
     "生成中": "Live",
-    "已校准": "Final",
+    "已校准": "Calibrated",
     "等待快照": "Awaiting quota",
     "未知": "Unknown",
     "余 ": "",
@@ -498,7 +611,7 @@ EN = {
     "工具执行中": "Tools active",
     "模型均速扣除可识别的工具等待，综合吞吐按整轮时间计算。": "Model avg excludes measured tool waits. Overall includes them.",
     "模型均速": "Model",
-    "模型速率": "Model",
+    "模型速率": "Speed",
     "正在执行": "Running",
     "工具等待": "Tool wait",
     "输出 Token": "Output tokens",
@@ -562,6 +675,7 @@ EN = {
     "网络或文件不可用，请稍后重试": "Network or file unavailable. Try again later.",
     "下载失败": "Download failed",
     "检查失败": "Check failed",
+    "暂无更高版本的稳定版": "No newer stable release available",
     "已是最新稳定版": "Up to date",
     "发现新版 v": "Available: v",
     "签名已验证": "Signature verified",
@@ -587,7 +701,6 @@ EN = {
     "关闭  Esc": "Close  Esc",
     "跟随本轮设置": "Current turn settings",
     "收起面板，点击浮窗或桌面快捷方式可重新打开": "Close this panel. Reopen it from the HUD or desktop shortcut.",
-    "指纹配置": "Probe settings",
     "手动抽测": "Manual",
     "选择核对轮次": "Select a turn",
     "逐轮核对": "Turn audit",
@@ -654,7 +767,9 @@ EN = {
     "模型 ID 不可用，未发起请求。": "Model ID unavailable. Nothing sent.",
     "保存失败，设置未更改": "Could not save. Settings unchanged.",
     "目标未收录，仅显示最相似候选": "Target not in the library. Closest candidate only.",
-    "按触发轮次的模型和档位抽检，自定义模型优先。": "Follow the triggering turn’s model and effort unless a model is pinned.",
+    "抽检推理强度": "Probe effort",
+    "仅用于独立抽检，不改对话设置。": "Applies to probes only. Chat settings stay unchanged.",
+    "按所选模型和推理强度抽检，复核沿用同一档位。": "Use the selected model and effort. Rechecks use the same effort.",
     "并发请求 3 次，仅被拒的组换语言补测一次，最多 6 次。": "3 parallel calls. Rejected prompts retry once in another language (6 calls max). ",
     "存疑或不一致时由 ModelBank 复核，失败组原题重试一次。复核额外消耗额度或 API 费用，两库合计最多 12 次。": "ModelBank rechecks uncertain results or mismatches, retrying failed prompts once. Rechecks use extra quota or API credits. Both checks together use up to 12 calls.",
     "消耗额度或 API 费用。": "Uses quota or API credits.",
@@ -1068,11 +1183,8 @@ EN = {
     "无法打开浏览器，请从使用说明访问 AntTrail": "Cannot open browser. See the AntTrail link in the guide.",
     "无法打开浏览器，请从使用说明访问项目主页": "Cannot open browser. Use the link in the guide.",
     "AntTrail · 蚁径": "AntTrail",
-    "一蚁探路，群蚁成径。": "Reuse what worked.",
-    "第一次跑通测试，Agent 把步骤写成 Skill。": "An agent records a successful test procedure as a skill.",
-    "换个对话或客户端，再说一句「跑测试」，": "Ask to run tests in another chat or client.",
-    "下一位 Agent 就能按需自动加载这份经验。": "The next agent can load that skill automatically.",
-    "点开引用可查看原文，流程变了就更新原 Skill。": "Follow references to the source. Update the skill when the procedure changes.",
+    "让智能体在工作中积累经验，让经验跨越对话、模型与智能体，成为项目持续演化的知识。":
+        "Agents learn as they work. Those lessons carry across conversations, models and agents, building a shared body of knowledge that evolves with your project.",
     "额度": "Quota",
     "小时": "h",
     "分钟": "min",
@@ -1102,7 +1214,7 @@ EN = {
     "请求": "Request",
     "待抽测": "Pending",
     "中 · 并发 ": " in progress · ",
-    " 组，可在指纹配置中停止本次。": " samples. Stop in Probe settings.",
+    " 组，可在抽检设置中停止本次。": " samples. Stop in Probe settings.",
     "等待读取额度": "Waiting for quota",
     "分": "m",
     "日": "d",

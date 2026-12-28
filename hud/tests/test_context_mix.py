@@ -83,6 +83,72 @@ class ContextMixTests(unittest.TestCase):
             self.assertFalse(stale.finish_context(lambda: True))
             self.assertIsNone(stale.context_mix.snapshot)
 
+    def test_split_media_headers_keep_record_boundaries_and_offsets(self):
+        from io import BytesIO
+        from telemetry import _READ_CHUNK, _read_record
+        for kind in ('image', 'audio'):
+            prefix = f'"type":"input_{kind}","{kind}_url":"data:{kind}/x;base64,'.encode()
+            for split in (1, len(prefix)//2, len(prefix)-1):
+                head = b'{' + b' ' * (_READ_CHUNK - split - 1) + prefix
+                end = b'","text":"keep"}\n'
+                row = head + b'A' * (_READ_CHUNK + 50) + end
+                stream = BytesIO(row + b'{}\n')
+                line, consumed = _read_record(stream, None)
+                self.assertEqual(consumed, len(row))
+                self.assertEqual(len(line), len(head + end))
+                self.assertEqual(line, head + end)
+                self.assertEqual(stream.readline(), b'{}\n')
+
+    def test_media_heavy_compactions_preserve_offsets_and_latest_mix(self):
+        from backports import zstd
+        from telemetry import _READ_CHUNK
+        media='A'*(_READ_CHUNK*2)
+        audio=dict(type='input_audio',audio_url='data:audio/wav;base64,'+media)
+        image=dict(type='input_image',image_url='data:image/png;base64,'+media)
+        tools=dict(type='additional_tools',tools=[dict(name='lookup')])
+        row=dict(type='message',role='user',content=[image,dict(type='input_text',text='hello'),audio])
+        history=[tools,row]
+        records=[obj('compacted',dict(replacement_history=[message('user',[],['old'])]),1),
+                 obj('compacted',dict(replacement_history=history),2),snapshot(3)]
+        reference=SessionTelemetry('unused','s1')
+        for record in records:
+            reference.consume(record)
+        data=b''.join(json.dumps(record).encode()+b'\n' for record in records)
+        with tempfile.TemporaryDirectory() as folder:
+            for compressed in (False,True):
+                path=Path(folder)/('archive.jsonl.zst' if compressed else 'test.jsonl')
+                path.write_bytes(zstd.compress(data) if compressed else data)
+                with patch('telemetry.json.loads',wraps=json.loads) as loads:
+                    tail=SessionTelemetry(path,'s1').poll(defer_context=True)
+                self.assertLess(max(len(call.args[0]) for call in loads.call_args_list),4096)
+                self.assertEqual(tail.offsets[str(path)],len(data))
+                self.assertTrue(tail.finish_context(lambda:False))
+                self.assertEqual(tail.compactions,reference.compactions)
+                self.assertEqual(vars(tail.context_mix),vars(reference.context_mix))
+                if not compressed:
+                    with path.open('ab') as stream:
+                        stream.write(json.dumps(snapshot(4,1234)).encode())
+                    tail.poll()
+                    self.assertEqual(tail.offsets[str(path)],len(data))
+                    with path.open('ab') as stream:
+                        stream.write(b'\n')
+                    tail.poll()
+                    self.assertEqual(tail.window_usage['used'],1234)
+
+    def test_long_record_cancellation_and_malformed_media(self):
+        from io import BytesIO
+        from telemetry import _READ_CHUNK, _read_record
+        broken=b'{"type":"input_image","image_url":"data:image/png;base64,'+b'A'*_READ_CHUNK+b'\n'
+        stream=BytesIO(broken+b'{}\n')
+        self.assertEqual(_read_record(stream,lambda:True),(None,0))
+        stream.seek(0)
+        line,size=_read_record(stream,None)
+        self.assertEqual(size,len(broken))
+        self.assertTrue(line.endswith(b'\n'))
+        with self.assertRaises(ValueError):
+            json.loads(line)
+        self.assertEqual(_read_record(stream,None),(b'{}\n',3))
+
     def test_rank_colors_follow_quantity_and_small_categories_survive(self):
         counts = dict(tools=30, rules=40, system=10, messages=20, other=50)
         ctx = dict(used=150, limit=1000, free=850)
@@ -138,6 +204,20 @@ class ContextMixTests(unittest.TestCase):
                                       memory=1, runtime=1))
         self.assertEqual(count_item(message('user', ['user.text'], ['hello'])), dict(messages=1))
         self.assertFalse(count_item(dict(type='reasoning', encrypted_content='skip')))
+
+    def test_repeated_schema_and_rule_counts_keep_their_own_categories(self):
+        from unittest.mock import Mock
+        enc = Mock(wraps=local_encoder())
+        tools = dict(type='additional_tools', tools=[dict(name='mcp__repeat', description='schema test')])
+        rules = message('developer', ['agents_md.test'], ['test rules block'])
+        system = message('system', [], ['test rules block'])
+        with patch('context_mix.local_encoder', return_value=enc), patch.dict('context_mix._shared_counts', clear=True):
+            first = count_item(tools)
+            self.assertEqual(count_item(tools), first)
+            self.assertEqual(count_item(rules)['rules'], count_item(system)['system'])
+            self.assertEqual(enc.encode_ordinary.call_count, 2)
+            count_item(message('user', [], ['test rules block']))
+            self.assertEqual(enc.encode_ordinary.call_count, 3)
 
     def test_declarations_and_interaction_are_disjoint(self):
         t = SessionTelemetry('unused', 's1')

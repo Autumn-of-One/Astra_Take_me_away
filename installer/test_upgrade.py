@@ -16,6 +16,8 @@ import threading
 import time
 import winreg
 
+from packaging.version import Version
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'hud'))
 import release
 
@@ -30,9 +32,9 @@ OLD, NEW = None, None
 
 
 def version_key(value):
-    if not re.fullmatch(r'(?:0|[1-9]\d{0,3})(?:\.(?:0|[1-9]\d{0,3})){2}', value):
+    if not (release.STABLE_VERSION.fullmatch(value) or release.BETA_VERSION.fullmatch(value)):
         raise ValueError(f'Invalid test version: {value}')
-    return tuple(map(int, value.split('.')))
+    return Version(value)
 
 
 def previous_release(new):
@@ -65,8 +67,16 @@ class Channel(BaseHTTPRequestHandler):
     delta = None
 
     def do_GET(self):
-        if self.path == '/releases/latest/download/'+MANIFEST:
-            data = json.loads((DIST/NEW/MANIFEST).read_text())
+        beta = release.BETA_VERSION.fullmatch(NEW)
+        if beta and self.path == '/releases?per_page=30':
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(json.dumps([dict(tag_name='v'+NEW, prerelease=True, draft=False,
+                target_commitish='Beta', assets=[dict(name=MANIFEST), dict(name=package(NEW).name)])]).encode())
+            return
+        stable = self.path == '/releases/latest/download/'+MANIFEST
+        if stable or (beta and self.path == f'/releases/download/v{NEW}/'+MANIFEST):
+            data = json.loads((DIST / (OLD if stable and beta else NEW) / MANIFEST).read_text())
             if self.mode == 'bad_signature':
                 signature = data['signature']
                 data['signature'] = ('B' if signature[0] == 'A' else 'A') + signature[1:]
@@ -193,13 +203,15 @@ def snapshot():
     return files, values
 
 
-def recovery_matrix():
+def recovery_matrix(upgraded_theme):
     """Run only against disposable, separately built -Test packages."""
     incoming, backup = DEST/'.incoming', DEST/'.rollback'
     control = shell_path(28)/(APP+'.setup-state')
     trace = ROOT/'recovery.log'
     prefs = ROOT/'data'/'ui-settings.json'
     old = snapshot()
+    old_files = {p.relative_to(DEST):hashlib.sha256(p.read_bytes()).digest()
+                 for p in (DEST/'app').rglob('*') if p.is_file()}
     assert old[1]['InstallLocation'][0] == str(DEST) and old[1]['DisplayVersion'][0] == OLD
     user_file = DEST/'app'/'user-note.txt'
     with user_file.open('xb') as stream:
@@ -219,12 +231,16 @@ def recovery_matrix():
 
     def unchanged():
         assert snapshot() == old
+        for rel, expected in old_files.items():
+            assert hashlib.sha256((DEST/rel).read_bytes()).digest() == expected, rel
         assert user_file.read_bytes() == b'user data' and not backup.exists()
 
     def launch(version, previous):
         state = wait('instance.json', lambda s: s['version'] == version and s['pid'] != previous, 60)
-        assert state['theme'] == 'forest' and Path(state['exe']) == EXE
-        wait('state.json', lambda s: s['language'] == 'en' and s['theme'] == 'forest')
+        # 回滚必须恢复旧版选中的森林。重试成功后按与正常升级相同的规则读取旧偏好。
+        theme = 'forest' if version == OLD else upgraded_theme
+        assert state['theme'] == theme and Path(state['exe']) == EXE
+        wait('state.json', lambda s: s['pid'] == state['pid'] and s['language'] == 'en' and s['theme'] == theme)
         assert hashlib.sha256(prefs.read_bytes()).hexdigest() == old[0][str(prefs)]
         return state['pid']
 
@@ -240,9 +256,16 @@ def recovery_matrix():
         directory.rmdir()
         unchanged()
     print('PASS unknown .incoming and .rollback left untouched')
-    status(run('stop'), 8)
+    # 进度文件短暂被只读句柄占用时必须重试，并真正走到停止故障点。
+    offset = len(trace.read_text()) if trace.exists() else 0
+    p = run('stop')
+    until(control.exists)
+    with deny_rename(control):
+        until(lambda: 'replace attempt=1 ' in trace.read_text()[offset:])
+    status(p, 8)
+    assert 'TEST: stop' in trace.read_text()[offset:]
     unchanged()
-    print('PASS 21 stop refused, original installation unchanged')
+    print('PASS 21 journal lock retried, stop refused, original installation unchanged')
     with deny_rename(DEST/'app'):
         status(run(), 8)
     unchanged()
@@ -368,7 +391,7 @@ def main():
     if args.recovery and not args.root:
         parser.error('--recovery requires --root')
     delta = json.loads((DIST/NEW/MANIFEST).read_text())['release'].get('delta')
-    if delta and delta['from'] == OLD and version_key(OLD) >= (1, 3, 0):
+    if delta and delta['from'] == OLD and version_key(OLD) >= Version('1.3.0'):
         Channel.delta = f'{APP}-delta-{OLD}-to-{NEW}-windows-x64.exe'
         assert delta['file'] == Channel.delta
         path = DIST/NEW/Channel.delta
@@ -417,10 +440,20 @@ def exercise(recovery, server, missing_base):
     click('theme')
     wait('state.json', lambda s: s['theme'] == 'forest')
     prefs = ROOT/'data'/'ui-settings.json'
+    beta = release.BETA_VERSION.fullmatch(NEW)
+    if beta:
+        assert not state['beta'] and not state['available']
+        Channel.mode = 'ok'
+        click('join-beta')
+        wait('state.json', lambda s: s['beta'] and s['installer'] and not s['working'])
+        assert not Channel.downloads
+        print('PASS Beta enrollment and signed notification before download')
     before = prefs.read_bytes()
+    # An older profile starts in Ocean once. A selection saved by an Ocean-aware version wins.
+    expected_theme = 'forest' if json.loads(before).get('ocean_default_applied') is True else 'ocean'
     if recovery:
         server.shutdown()
-        recovery_matrix()
+        recovery_matrix(expected_theme)
         return
     full = package(NEW).name
     attempts = [Channel.delta, full] if Channel.delta else [full]
@@ -428,7 +461,8 @@ def exercise(recovery, server, missing_base):
         Channel.mode = mode
         Channel.downloads.clear()
         click('refresh')
-        offer = wait('state.json', lambda s: s['installer'] and f'Available: v{NEW}' in s['status']
+        label = 'Beta available' if beta else 'Available'
+        offer = wait('state.json', lambda s: s['installer'] and f'{label}: v{NEW}' in s['status']
                      and s['available']['version'] == NEW)
         if Channel.delta:
             assert 'Delta update' in offer['status'] and 'MB' in offer['status']
@@ -440,18 +474,27 @@ def exercise(recovery, server, missing_base):
         assert Channel.downloads == attempts, Channel.downloads
         assert process.poll() is None and not list((ROOT/'updates').iterdir())
     if missing_base:
-        (DEST/'app/dubias/modelbank.cjs').rename(ROOT/'held-modelbank.cjs')
+        # 使用两代打包方式都会复用的离线词表，旧版专用文件本就应被淘汰。
+        vocab, = (DEST/'app/context-runtime/encoding').iterdir()
+        vocab.rename(ROOT/'held-vocabulary')
     click('install')
     process.wait(timeout=120)
     instance = wait('instance.json', lambda s: s['version'] == NEW and s['pid'] != process.pid, 55)
     assert Path(instance['exe']).resolve() == EXE
-    assert instance['theme'] == 'forest' and Path(instance['data']).resolve() == prefs.parent.resolve() and prefs.read_bytes() == before
+    assert instance['theme'] == expected_theme, (instance['theme'], expected_theme)
+    assert Path(instance['data']).resolve() == prefs.parent.resolve() and prefs.read_bytes() == before
+    print(f'PASS theme: forest -> {expected_theme}, previous preference file unchanged')
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER, REG) as key:
         assert winreg.QueryValueEx(key, 'DisplayVersion')[0] == NEW
     state = wait('state.json', lambda s: s.get('pid') == instance['pid'] and s.get('version') == NEW
-                 and s['language'] == 'en' and 'Up to date' in s['status'] and not s['visible'])
+                 and s['language'] == 'en' and not s['visible']
+                 and (('No newer stable or beta' in s['status'] and s['beta']) if beta else 'Up to date' in s['status']))
     assert state['qt_only'] and state['encoder'] and state['dubias'] and state['offline_rates']
     assert state['modelbank'] and state['capture'] and not state['available']
+    if (DEST/'app/dubias/runtime').exists():
+        assert not (DEST/'app/dubias/node.exe').exists()
+        assert not (DEST/'app/dubias/node_modules').exists()
+    assert state['theme'] == expected_theme
     assert state['pending_probe'] == '更新抽检'
     assert Channel.downloads == (attempts if missing_base else attempts[:1]), Channel.downloads
     print('PASS successful transfer:', Channel.downloads)

@@ -1,4 +1,4 @@
-"""Build the per-user NSIS installer and sign the matching stable-channel manifest."""
+"""Build the per-user NSIS installer and sign the matching update manifest."""
 import argparse
 import base64
 import hashlib
@@ -13,12 +13,15 @@ import sys
 import tempfile
 from urllib.request import urlopen
 
+from packaging.version import Version
 from PIL import Image, ImageDraw
 import publisher
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 HUD = ROOT/'hud'
+THEME_TEXTURES = ('steam-steel.jpg', 'steam-plates.jpg', 'steam-nameplate.jpg',
+                  'steam-chips.png', 'steam-grain.png', 'steam-rust.png', 'cosmos-walnut.png')
 sys.path.insert(0, str(HUD))
 import release
 from updates import canonical
@@ -61,23 +64,32 @@ def build_capture(work):
     return output
 
 
+def windows_version(version):
+    parsed = Version(version)
+    return (*parsed.release, parsed.pre[1] if parsed.pre else 0)
+
+
 def freeze(work, version, test, pub):
     src = work/'src'
     src.mkdir(parents=True, exist_ok=True)
     for file in HUD.glob('*.py'):
         shutil.copy2(file, src)
+    for name in THEME_TEXTURES:
+        shutil.copy2(HUD/name,src/name)
     channel = (HUD/'release.py').read_text(encoding='utf-8')
+    if not test and release.BETA_VERSION.fullmatch(version):
+        channel = channel.replace(f"VERSION = '{release.VERSION}'", f"VERSION = '{version}'")
     if test:
         shutil.copy2(HERE/'test_driver.py', src)
         for name, value in [('TEST', True), ('PUBLIC_KEY', pub), ('VERSION', version)]:
             channel, count = re.subn(rf'^{name} = .*$', f'{name} = {value!r}', channel, flags=re.M)
             if count != 1:
                 raise ValueError(f'Missing or duplicate release assignment: {name}')
-        channel += "\nBASE = 'http://127.0.0.1:49261/releases'\n"
+        channel += "\nBASE = 'http://127.0.0.1:49261/releases'\nRELEASES_API = BASE\n"
     (src/'release.py').write_text(channel, encoding='utf-8')
     capture = build_capture(work)
     icon(work/'astra.ico')
-    nums = tuple(map(int, version.split('.'))) + (0,)
+    nums = windows_version(version)
     info = dict(FileDescription='Astra Take Me Away', ProductName='Astra Take Me Away',
                 OriginalFilename='AstraHUD.exe', FileVersion=version, ProductVersion=version)
     strings = ','.join(f'StringStruct({k!r},{v!r})' for k,v in info.items())
@@ -87,6 +99,9 @@ def freeze(work, version, test, pub):
  VarFileInfo([VarStruct('Translation',[1033,1200])])])""")
     subprocess.run([sys.executable, '-m', 'PyInstaller', '--noconfirm', '--windowed', '--onedir',
                     '--name', 'AstraHUD', '--icon', 'astra.ico', '--version-file', 'version.txt',
+                    '--hidden-import', '_cffi_backend', '--exclude-module', 'cryptography',
+                    '--exclude-module', 'setuptools', '--exclude-module', 'distutils',
+                    '--exclude-module', 'PySide6.QtNetwork',
                     '--hidden-import', 'tiktoken_ext.openai_public', '--add-data', 'astra.ico:.',
                     '--log-level', 'WARN',
                     '--exclude-module', 'tkinter', '--exclude-module', 'tk_hud',
@@ -94,11 +109,31 @@ def freeze(work, version, test, pub):
     app = work/'dist'/'AstraHUD'
     if any((app/'_internal'/name).exists() for name in ('_tkinter.pyd', '_tk_data', '_tcl_data')):
         raise RuntimeError('Unexpected Tcl/Tk dependencies in the Qt distribution')
+    for name in THEME_TEXTURES:
+        shutil.copy2(src/name,app/'_internal'/name)
     shutil.copy2(capture, app/'_internal'/capture.name)
-    dubias = ROOT/'dubias'
-    shutil.copytree(dubias/'node_modules', app/'dubias'/'node_modules')
-    for name in ('node.exe', 'modelbank.cjs', 'NODE-LICENSE.txt', 'LICENSE.lmfpd', 'package.json', 'package-lock.json'):
-        shutil.copy2(dubias/name, app/'dubias')
+    # 只打包自测通过的计分资源，开发目录可能同时保留旧版对照环境。
+    runtime = Path('dubias/runtime')
+    (app/runtime).mkdir(parents=True)
+    for name in ('core.js','rerank.dll','shared_detector.bin','models.json','LICENSE.lmfpd'):
+        shutil.copy2(ROOT/runtime/name, app/runtime)
+    qt = app/'_internal/PySide6'
+    plugins = {'platforms/qwindows.dll', 'styles/qmodernwindowsstyle.dll', 'iconengines/qsvgicon.dll',
+               'imageformats/qico.dll', 'imageformats/qsvg.dll', 'imageformats/qgif.dll', 'imageformats/qjpeg.dll'}
+    for file in (qt/'plugins').rglob('*.dll'):
+        if file.relative_to(qt/'plugins').as_posix() not in plugins:
+            file.unlink()
+    # NSIS 会保留空目录，但升级清单只记录文件。构建时移除裁剪留下的空插件目录。
+    for folder in (qt/'plugins').iterdir():
+        if folder.is_dir() and not any(folder.iterdir()):
+            folder.rmdir()
+    for file in (qt/'translations').glob('*.qm'):
+        if not re.search(r'_(zh|en)(_|$)', file.stem):
+            file.unlink()
+    if not (qt/'opengl32sw.dll').is_file() or not list((app/'_internal').glob('_cffi_backend*.pyd')):
+        raise RuntimeError('Missing software renderer or signature backend')
+    if not test and ((src/'test_driver.py').exists() or (qt/'QtTest.pyd').exists() or (qt/'Qt6Test.dll').exists()):
+        raise RuntimeError('Unexpected test driver in production build')
     vocab = ROOT/'context-runtime'/'encoding'/VOCAB
     (app/'context-runtime'/'encoding').mkdir(parents=True)
     shutil.copy2(vocab, app/'context-runtime'/'encoding')
@@ -113,12 +148,13 @@ def freeze(work, version, test, pub):
         shutil.copy2(text, licenses)
     shutil.copy2(HERE/'THIRD-PARTY.md', licenses)
     shutil.copy2(Path(sys.prefix)/'LICENSE_PYTHON.txt', licenses/'Python.txt')
-    for package in ('PySide6-Essentials', 'shiboken6', 'tiktoken', 'cryptography', 'packaging',
+    for package in ('PySide6-Essentials', 'shiboken6', 'backports.zstd', 'tiktoken', 'pynacl', 'quickjs-ng', 'cffi', 'packaging',
                     'regex', 'requests', 'certifi', 'urllib3', 'charset_normalizer', 'idna'):
         dist = metadata.distribution(package)
         for file in dist.files or []:
             if '.dist-info' in str(file) and 'license' in file.name.lower():
                 shutil.copy2(dist.locate_file(file), licenses/(package+'-'+file.name))
+    shutil.copy2(licenses/'packaging-LICENSE.APACHE', licenses/'wasm2c-LICENSE.APACHE')
     return app
 
 
@@ -128,8 +164,9 @@ def build_transaction(work, app, test, version):
     required = ['AstraHUD.exe', '_internal/AstraCapture.exe', '_internal/base_library.zip',
                 f'_internal/python{sys.version_info.major}{sys.version_info.minor}.dll',
                 '_internal/PySide6/Qt6Core.dll', '_internal/PySide6/Qt6Widgets.dll',
-                '_internal/PySide6/plugins/platforms/qwindows.dll', 'dubias/node.exe',
-                'dubias/modelbank.cjs', 'context-runtime/encoding/'+VOCAB]
+                '_internal/PySide6/plugins/platforms/qwindows.dll', 'dubias/runtime/core.js',
+                'dubias/runtime/rerank.dll', 'dubias/runtime/models.json',
+                'dubias/runtime/shared_detector.bin', 'context-runtime/encoding/'+VOCAB]
     for name in required:
         if not (app/name).is_file() or not (app/name).stat().st_size:
             raise RuntimeError(f'Missing required application file: {name}')
@@ -161,6 +198,7 @@ def compile_setup(work, app, output, test, version, *, delta_from=None):
     if not delta_from:
         build_transaction(work, app, test, version)
     subprocess.run([str(nsis), '/V2', '/INPUTCHARSET', 'UTF8', '/DVERSION='+version,
+                    '/DWINVERSION=' + '.'.join(map(str, windows_version(version))),
                     '/DID='+release.APP_ID, '/DWORK='+str(work), '/DOUTPUT='+str(output),
                     *(['/DDELTA_FROM='+delta_from, '/DDELTA_FILES='+str(app)] if delta_from else []),
                     *(['/DTEST'] if test else []), str(HERE/'windows'/'setup.nsi')], check=True)
@@ -198,48 +236,51 @@ def build_delta(target, app, test, version, old):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--test-version', help='Isolated loopback test installer only')
+    channel = parser.add_mutually_exclusive_group()
+    channel.add_argument('--test-version', help='Isolated loopback test installer only')
+    channel.add_argument('--beta-version', help='Signed Beta prerelease, e.g. 1.3.1-beta.1')
     parser.add_argument('--delta-from', help='Use this previous version instead of the latest local inventory')
     args = parser.parse_args()
     test = args.test_version is not None
-    version = args.test_version if test else release.VERSION
-    if not re.fullmatch(r'(?:0|[1-9]\d{0,3})(?:\.(?:0|[1-9]\d{0,3})){2}', version):
-        raise ValueError('Expected a stable three-part version number')
-    if not test:
+    version = args.test_version if test else args.beta_version if args.beta_version is not None else release.VERSION
+    beta = bool(release.BETA_VERSION.fullmatch(version))
+    if args.beta_version is not None and not beta:
+        parser.error('Expected X.Y.Z-beta.N with N starting at 1')
+    if not test and args.beta_version is None and beta:
+        parser.error('Use --beta-version for prereleases')
+    if not beta and not release.STABLE_VERSION.fullmatch(version):
+        parser.error('Expected X.Y.Z or X.Y.Z-beta.N')
+    if not test and not beta:
         if not re.search(rf'^\*\*Windows x64\*\* .* v{re.escape(version)}$', (ROOT/'README.md').read_text(encoding='utf-8'), re.M):
             raise ValueError('Version mismatch in README.md')
         for file in (HUD/'plugin.json', HUD/'.codex-plugin'/'plugin.json'):
             if json.loads(file.read_text(encoding='utf-8'))['version'] != version:
                 raise ValueError(f'Version mismatch in {file}')
-    else:
+    if test:
         release.APP_ID += '-Test'
-    # npm ci 会还原上游包，避免把缺少抽检隔离参数的 CLI 打进安装包。
-    subprocess.run(['git', 'apply', '--reverse', '--check', '--directory=dubias/node_modules/lmfpd',
-                    'dubias/lmfpd-codex.patch'], cwd=ROOT, check=True)
+    subprocess.run([sys.executable, '-s', str(ROOT/'tools/prepare_dubias.py'), '--check'], check=True)
     signer = publisher.key(test, create=test)
     public = publisher.public(signer)
     if not test and public != release.PUBLIC_KEY:
         raise ValueError('The local signing key does not match the pinned publisher key')
-    license_text(ROOT/'dubias'/'NODE-LICENSE.txt',
-                 'https://raw.githubusercontent.com/nodejs/node/v24.11.1/LICENSE',
-                 '537308465103a306d0e3eecf42632b4ff1b48aaaec044e9fc10a78c81fd00b34')
     if not local_encoder():
-        raise RuntimeError('Prepare the vocabulary, Dubias and Node license before building')
-    root = Path(os.environ.get('ASTRA_TEST_DIST', HERE/'dist'/'test')) if test else HERE/'dist'/'stable'
+        raise RuntimeError('Prepare the vocabulary before building')
+    root = Path(os.environ.get('ASTRA_TEST_DIST', HERE/'dist'/'test')) if test else HERE/'dist'/('beta' if beta else 'stable')
     target = root.resolve()/version
     work = target/'work'
     output = target/release.filename(version)
     app = freeze(work, version, test, public)
     compile_setup(work, app, output, test, version)
     item = dict(version=version, repo=release.REPOSITORY, **asset(output))
-    def number(v):
-        return tuple(map(int, v.split('.')))
-    older = [d.name for d in target.parent.iterdir() if re.fullmatch(r'(?:0|[1-9]\d{0,3})(?:\.(?:0|[1-9]\d{0,3})){2}', d.name)
-             and number(d.name) < number(version) and (d/'work/files.tsv').is_file() and (d/release.MANIFEST).is_file()]
+    if beta:
+        item['channel'] = release.BETA_BRANCH
+    pattern = release.BETA_VERSION if beta else release.STABLE_VERSION
+    older = [d.name for d in target.parent.iterdir() if pattern.fullmatch(d.name)
+             and Version(d.name) < Version(version) and (d/'work/files.tsv').is_file() and (d/release.MANIFEST).is_file()]
     if args.delta_from and args.delta_from not in older:
         parser.error('Expected an earlier build with manifest and work/files.tsv')
     if older:
-        delta = build_delta(target, app, test, version, args.delta_from or max(older, key=number))
+        delta = build_delta(target, app, test, version, args.delta_from or max(older, key=Version))
         if delta['size'] < item['size']:
             item['delta'] = delta
             print(delta)

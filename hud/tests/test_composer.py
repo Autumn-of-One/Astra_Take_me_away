@@ -100,7 +100,7 @@ class ComposerWindowTests(unittest.TestCase):
         app = QApplication.instance() or QApplication([])
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
-            write_preferences(root/'data/ui-settings.json', 'system', True, False, view_mode='auto')
+            write_preferences(root/'data/ui-settings.json', 'obsidian', True, False, view_mode='auto')
             w = QtHUDWindow(home=root/'home', data=root/'data', start_services=False)
             try:
                 w.follow = False
@@ -143,7 +143,8 @@ class ComposerWindowTests(unittest.TestCase):
             p.setRenderHint(QPainter.Antialiasing)
             try:
                 view = SimpleNamespace(composer_strip=strip, composer_background=bg, update_available=None,
-                                       _small_probe_badge=lambda: None,
+                                       _spinning_rate=lambda snap: False,
+                                       _small_probe_badge=lambda: None, _active_theme=lambda: dict(dark=bg=='#2e2e2e',digit_style='sans'),
                                        _font=QtHUDWindow._font)
                 QtHUDWindow._paint_composer_strip(view, p, *strip.size, snap)
             finally:
@@ -316,7 +317,7 @@ class ComposerWindowTests(unittest.TestCase):
         from hud_qt import QtHUDWindow
         app = QApplication.instance() or QApplication([])
         with tempfile.TemporaryDirectory() as folder:
-            write_preferences(Path(folder)/'data/ui-settings.json', 'system', True, False, view_mode='auto')
+            write_preferences(Path(folder)/'data/ui-settings.json', 'obsidian', True, False, view_mode='auto')
             w = QtHUDWindow(home=Path(folder)/'home', data=Path(folder)/'data', start_services=False)
             # Render in memory without opening another native tool window.
             w.visible = True
@@ -503,7 +504,7 @@ class ComposerWindowTests(unittest.TestCase):
         app = QApplication.instance() or QApplication([])
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
-            write_preferences(root/'data/ui-settings.json', 'system', True, False, view_mode='auto')
+            write_preferences(root/'data/ui-settings.json', 'obsidian', True, False, view_mode='auto')
             w = QtHUDWindow(home=root/'home', data=root/'data', start_services=False)
             try:
                 w.follow = False
@@ -541,7 +542,7 @@ class ComposerWindowTests(unittest.TestCase):
         from tk_hud import Widget
         with tempfile.TemporaryDirectory() as folder, patch.object(Widget, 'start_background_services', return_value=False):
             root = Path(folder)
-            write_preferences(root/'data/ui-settings.json', 'system', True, False, view_mode='auto')
+            write_preferences(root/'data/ui-settings.json', 'obsidian', True, False, view_mode='auto')
             w = Widget(home=root/'home', data=root/'data')
             # 与 self.frame() 使用同一个模拟前台，真实窗口遮挡由专门的用例验证。
             self.enterContext(patch.object(w.desktop_colors, 'foreground', return_value=77))
@@ -581,7 +582,7 @@ class ComposerWindowTests(unittest.TestCase):
                 self.assertIn('对话累计', painted())
                 w.hover = False
                 w.draw()
-                self.assertIn('费用估算 · 美元', painted())
+                self.assertIn('费用估算', painted())
                 w.button_actions['collapse']()
                 w.accept_frames(self.frame(440))
                 self.assertIn('正常用', painted())
@@ -611,7 +612,7 @@ class ComposerWindowTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             prefs = root/'data/ui-settings.json'
-            write_preferences(prefs, 'system', True, False, view_mode='auto', panel_open=True)
+            write_preferences(prefs, 'obsidian', True, False, view_mode='auto', panel_open=True)
             w = QtHUDWindow(home=root/'home', data=root/'data', start_services=False)
             self.enterContext(patch.object(w.desktop_colors, 'foreground', return_value=77))
             w.resident = True
@@ -671,7 +672,7 @@ class ComposerWindowTests(unittest.TestCase):
         app = QApplication.instance() or QApplication([])
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
-            write_preferences(root/'data/ui-settings.json', 'system', True, False, view_mode='auto')
+            write_preferences(root/'data/ui-settings.json', 'obsidian', True, False, view_mode='auto')
             w = QtHUDWindow(home=root/'home', data=root/'data', start_services=False)
             try:
                 w.follow = False

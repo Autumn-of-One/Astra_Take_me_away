@@ -22,6 +22,7 @@ from PySide6.QtGui import (
     QFontMetricsF,
     QPainter,
     QPen,
+    QRegion,
 )
 from PySide6.QtWidgets import (
     QApplication,
@@ -35,13 +36,20 @@ from composer import pace_ink
 from dubias_local import PROBE_COUNT, TurnRanking, guard_subscription, native_codex
 from auto_probe import AutoProbe, INSTALL_REASONS, REVIEW
 from hud_model import (
-    DETAIL_WIDTH, HUD_NAME, METRICS_HEIGHT, VIEW_MODES, DISPLAY_GROUPS, context_rows, cost_buttons, cost_detail_layout,
+    DETAIL_WIDTH, HUD_NAME, SPEED_HEIGHT, METRICS_HEIGHT, VIEW_MODES, DISPLAY_GROUPS, context_rows, cost_buttons, cost_detail_layout,
     detail_layout, hud_dimensions,
 )
 from native_window import apply_acrylic, configure_hwnd, show_hwnd_noactivate
 from placement import OverlayPlacement
 from sizing import compute_drag_resize, effective_scale
 from skins import SKINS, hud_theme
+import skin_ocean
+import skin_industrial as steam
+import skin_forest
+import skin_art
+from skin_scene import motion_allowed
+import skin_cosmos
+from hud_model import QUOTA_ROW_HEIGHT
 from transparent import DEFAULT_BG, background_color, mix, palette, sample_points
 from runtime import RuntimeEngine
 from qt_dialogs import DialogActions, _TooltipBubble
@@ -266,6 +274,7 @@ class QtHUDWindow(QWidget, RuntimeEngine, DialogActions, HUDPainting):
         self._toast_text = ''
         self._toast_until = 0.0
         self._pulse_phase = 0.0
+        self._margin_motion = False
         self._strip_paint_key = None
         self._morph_start_geom: QRect | None = None
         self._morph_end_geom: QRect | None = None
@@ -318,7 +327,6 @@ class QtHUDWindow(QWidget, RuntimeEngine, DialogActions, HUDPainting):
         self._expanded_cache = None
         self._idle_frame = None
         self._ready_sections = (False, False, False, 0)
-        QApplication.styleHints().colorSchemeChanged.connect(self._system_scheme_changed)
         self._apply_skin_palette()
         self._sync_size_immediate()
         self.hide()
@@ -445,7 +453,9 @@ class QtHUDWindow(QWidget, RuntimeEngine, DialogActions, HUDPainting):
 
     def _on_tick(self):
         g = self.geometry()
-        self.tick_update(f'{g.width()}x{g.height()}+{g.x()}+{g.y()}')
+        watch = self.tick_update(f'{g.width()}x{g.height()}+{g.x()}+{g.y()}')
+        if watch is None:
+            return
         if self.settings_dialog and self.settings_dialog.isVisible():
             self.settings_dialog.refresh_capture()
         # A resident process still accepts open requests while no desktop host exists.
@@ -454,7 +464,6 @@ class QtHUDWindow(QWidget, RuntimeEngine, DialogActions, HUDPainting):
             interval = 10000 if idle else regular
             if timer.interval() != interval:
                 timer.setInterval(interval)
-        watch = visible_watch(self)
         self._turn_rank.poll(self.thread, watch)
         if not self.closed and not self._demo_mode:
             manual = self._watch_dialog and self._watch_dialog.task
@@ -532,6 +541,14 @@ class QtHUDWindow(QWidget, RuntimeEngine, DialogActions, HUDPainting):
         if self.view_mode == 'compact':
             return 'compact'
         return 'expanded' if self.panel_open else 'pill'
+
+    def _needs_context_mix(self):
+        if not (self.visible and self.app_active and self._target_display_state() == 'expanded'):
+            return False
+        if self.display_options['limit']:
+            # 模块数量受限时，按实际排版决定上下文是否有位置。
+            return bool(self.tail and self._expanded_cache and self._expanded_cache[1].context.height)
+        return 'context' not in self.display_options['full']
 
     def _corner_radius(self):
         if self._display_state == 'pill':
@@ -626,6 +643,14 @@ class QtHUDWindow(QWidget, RuntimeEngine, DialogActions, HUDPainting):
         cost = snap['cost']
         col_width = (width - 32) / 2 - 3
         amounts = cost_buttons(cost, self.cost_scope)
+        inline_cost = self.skin == 'ocean' and self._cost_fits_row(width-32, amounts)
+        if self.skin == 'cosmos':
+            font = self._font(9, medium=True, family='sans')
+            amount_height = max(text_height(font, self.ui(label).lstrip('▸▾▴▶▼ '), cell-15, 22)
+                                for (_, label), (_, cell) in zip(amounts, skin_cosmos.price_cells(width)))
+        else:
+            amount_height = max(text_height(self._font(11, medium=True), self.ui(value), col_width-8, 22)
+                                for _, value in amounts)
         if breakdown is None:
             breakdown = self._cost_detail(cost, width)
         timing = bool(snap['turn']['timing'])
@@ -640,13 +665,17 @@ class QtHUDWindow(QWidget, RuntimeEngine, DialogActions, HUDPainting):
             self._ready_sections = timing, trend, context, note_height
         return detail_layout(
             len(snap['quotas']), snap['feedback']['visible'], trend,
-            amount_height=max(text_height(self._font(11, medium=True), self.ui(value), col_width-8, 22) for _, value in amounts),
+            inline_cost=inline_cost, cost_inset=(skin_cosmos.COST_INSET if self.skin=='cosmos'
+                                                 else skin_ocean.COST_INSET if self.skin=='ocean' else 6 if self.skin in ('forest','industrial') else 0),
+            quota_row_height=skin_cosmos.ROW_HEIGHT if self.skin=='cosmos' else QUOTA_ROW_HEIGHT,
+            amount_height=amount_height,
             note_height=note_height,
             breakdown_height=breakdown.height,
             context_open=self.context_open and bool(snap.get('context_window')),
             context_rows=len(context_rows(snap)) if self.context_open else 0,
             has_context=context,
-            metrics_height=METRICS_HEIGHT if timing else 0,
+            speed_height=76 if self.skin=='industrial' else SPEED_HEIGHT,
+            metrics_height=(51 if self.skin=='industrial' else METRICS_HEIGHT) if timing else 0,
             hidden=self.display_options['full'],
             limit=self.display_options['limit'] if limit is None else limit,
         )
@@ -666,6 +695,9 @@ class QtHUDWindow(QWidget, RuntimeEngine, DialogActions, HUDPainting):
             if strip and not self.composer_clicked:
                 self.render_scale = strip.panel_scale(self.render_scale, lw, lh)
         self.logical_width, self.logical_height = lw, lh
+        if (state == 'expanded' and snap['mix_pending'] and snap['context_window']
+                and self._needs_context_mix() and not self.tail.track_context):
+            self.poll_logs_once()
         self.width, self.height = round(lw*self.render_scale), round(lh*self.render_scale)
         x, y = self._position_for_size(frame, self.width, self.height)
         return QRect(x, y, self.width, self.height)
@@ -732,19 +764,16 @@ class QtHUDWindow(QWidget, RuntimeEngine, DialogActions, HUDPainting):
                 self._morph_to_state('pill')
 
     # --- Theme & transparent desktop sampling ---
-    def _system_scheme_changed(self, scheme):
-        if self.skin == 'system' and not self.closed:
-            self._apply_skin_palette(scheme)
-            self._refresh_acrylic()
-            self.update()
-
-    def _apply_skin_palette(self, scheme=None):
+    def _apply_skin_palette(self):
+        self._paper_shell = None
+        self._scene = (skin_cosmos.Scene() if self.skin == 'cosmos' else
+                       skin_ocean.Scene() if self.skin == 'ocean' else
+                       skin_forest.Scene() if self.skin == 'forest' else
+                       steam.Scene() if self.skin == 'industrial' else None)
+        self._expanded_cache = None
         self.transparent_body = self.skin == 'transparent'
         if self.skin != 'transparent':
-            if scheme is None:
-                scheme = QApplication.styleHints().colorScheme()
-            dark = None if scheme == Qt.ColorScheme.Unknown else scheme == Qt.ColorScheme.Dark
-            t = hud_theme(self.skin, dark=dark)
+            t = hud_theme(self.skin)
             self.themes = {name: dict(t) for name in ('header', 'speed', 'usage', 'quota')}
             self.sample_valid = False
             self.sample_count = 0
@@ -762,8 +791,6 @@ class QtHUDWindow(QWidget, RuntimeEngine, DialogActions, HUDPainting):
             self.guard_dialog.apply_theme()
 
     def _active_theme(self):
-        if self.skin == 'system':
-            return self.themes['header']
         base = hud_theme(self.skin)
         if self.skin == 'transparent':
             inline = self.composer_strip and self._display_state == 'pill'
@@ -785,7 +812,7 @@ class QtHUDWindow(QWidget, RuntimeEngine, DialogActions, HUDPainting):
             )
             # 状态色沿用同明暗的固定主题，透明底只改变底色和文字。
             semantic = hud_theme('obsidian' if dark_bg else 'frosted')
-            base.update({key: semantic[key] for key in ('accent', 'live', 'ok', 'warn', 'danger')})
+            base.update({key: semantic[key] for key in ('accent', 'live', 'ok', 'warn', 'danger', 'green', 'series2', 'series3', 'track')})
         # 反色面板只取周围底色，不叠印底下的文字。Windows 接受亚克力请求
         # 也不保证实际模糊，卡片仍需遮住高对比文本。胶囊保留原有透明度。
         if self._display_state != 'pill':
@@ -874,6 +901,11 @@ class QtHUDWindow(QWidget, RuntimeEngine, DialogActions, HUDPainting):
 
     # --- Preference actions ---
     def apply_skin(self):
+        if self._scene:
+            # 动画回调会引用旧场景，先断开引用再释放该主题的贴图。
+            self._scene.jobs.clear()
+            for texture in self._scene.textures:
+                texture.cache_clear()
         self._apply_skin_palette()
         self._refresh_acrylic()
         self._show_toast(f'主题：{SKINS[self.skin]}')
@@ -886,12 +918,6 @@ class QtHUDWindow(QWidget, RuntimeEngine, DialogActions, HUDPainting):
         self._hold_pill = self.minimal and self.hover_opens_panel
         self._morph_to_state(self._target_display_state())
         self._show_toast(f'视图：{VIEW_MODES[self.view_mode].split("（")[0]}')
-
-    def toggle_pin_view(self):
-        if self.view_mode == 'expanded':
-            self.set_view_mode('auto')
-        else:
-            self.set_view_mode('expanded')
 
     def _ui_scale_changed(self):
         self._sync_size_immediate()
@@ -913,21 +939,40 @@ class QtHUDWindow(QWidget, RuntimeEngine, DialogActions, HUDPainting):
         scale = self.render_scale
         return QRectF(9*scale, 11*scale, 20*scale, 23*scale).toAlignedRect()
 
+    def _pulse_region(self):
+        region = QRegion(self._pulse_rect())
+        if self._margin_motion:
+            scale = self.render_scale
+            height = QWidget.height(self) - 54*scale
+            if height > 0:
+                for left in (5*scale, QWidget.width(self)-15*scale):
+                    region |= QRegion(QRectF(left,36*scale,10*scale,height).toAlignedRect())
+        return region
+
     def _on_pulse_tick(self):
         self._pulse_phase = (self._pulse_phase + 0.14) % (math.tau)
         if self._toast_text and time.monotonic() >= self._toast_until:
             self._toast_text = ''
             snap = self._paint_snapshot
-            if not (self.visible and self.app_active and snap['header']['pulse']):
+            if self._scene or not (self.visible and self.app_active and (snap['header']['pulse'] or self._margin_motion)):
                 self._sync_pulse_timer(False)
             self.update()
-        else:
-            # Only the status dot animates. Keep the rest of the toolbar and card still.
-            self.update(self._pulse_rect())
+        elif not self._scene:
+            self.update(self._pulse_region())
 
     def _on_activity_tick(self):
+        scene = self._scene
+        if scene and not (self.composer_strip and self._display_state == 'pill'):
+            if not (self.visible and self.app_active and scene.running()):
+                self._activity_timer.stop()
+                return
+            scene.advance()
+            if self.skin=='industrial' and scene.last>=scene.fast_until and self._activity_timer.interval()==16:
+                self._activity_timer.setInterval(66)
+            self.update(scene.region)
+            return
         turn = self._paint_snapshot['turn']
-        if not (self.visible and self.app_active and self._activity_box and (turn.get('tool_active') or turn.get('first_wait'))):
+        if not (self.visible and self.app_active and self._activity_box and (self._spinning_rate(self._paint_snapshot) or turn.get('tool_active') or turn.get('first_wait') or turn.get('output_state'))):
             self._activity_timer.stop()
             return
         b, s = self._activity_box, self.render_scale
@@ -958,20 +1003,22 @@ class QtHUDWindow(QWidget, RuntimeEngine, DialogActions, HUDPainting):
                                q['pace_label'], q['alert_level'], q['observed_at'],
                                round(q['time_left_percent'], 1) if q['time_left_percent'] is not None else None)
                               for q in snap['quotas'])
-            latest = self._latest_probe()
+            latest = self._latest_probe(snap['watch'])
             key = (self.thread, snap['header'], snap['turn'], snap['session'], snap['watch'], snap['cost'],
                    snap['context_window'], snap['context_mix'], snap['mix_pending'], snap['compactions'],
                    snap['feedback'], snap['quota_caption'], quota_key, latest, self.auto_probe.running,
                    self.auto_probe.guard.enabled, self.auto_probe.guard.error, self.auto_probe.guard_batch,
                    self.update_available, self.composer_strip, host.get('width'), host.get('height'), host.get('work'))
+            # The regular UI heartbeat wakes a due meteor without animating between flights.
             if (passive and key == self._idle_frame and self._display_state == target
-                    and not (self._hover_target or '').startswith('clock-')):
+                    and not (self._hover_target or '').startswith('clock-')
+                    and not (isinstance(self._scene, skin_cosmos.Scene) and self._scene.meteor_due(time.monotonic()))):
                 return
             self._idle_frame = key
         else:
             self._idle_frame = None
         self._paint_snapshot = snap
-        if not (snap['turn'].get('tool_active') or snap['turn'].get('first_wait')):
+        if not self._scene and not (snap['turn'].get('tool_active') or snap['turn'].get('first_wait') or snap['turn'].get('output_state')):
             self._activity_timer.stop()
         if self._morph_anim.state() == QVariantAnimation.Stopped and self._press_pos is None and not self._menu_open and self.selector is None:
             if target != self._display_state:
@@ -983,6 +1030,9 @@ class QtHUDWindow(QWidget, RuntimeEngine, DialogActions, HUDPainting):
             self.history.append(dict(at=time.time(), thread_id=self.thread, loading=self.loading, visible=self.visible))
             self.history = self.history[-30:]
             self.last_render = state_key
+        self._margin_motion = bool(not self._scene and self.skin != 'transparent'
+                                   and target != 'pill' and snap['turn']['active']
+                                   and self.display_options.get('margin_motion', True) and motion_allowed())
         inline = self.composer_strip and self._display_state == 'pill'
         if inline:
             self._sync_pulse_timer(False)
@@ -992,9 +1042,9 @@ class QtHUDWindow(QWidget, RuntimeEngine, DialogActions, HUDPainting):
             key = (self.composer_strip.logical_width, self.render_scale, self.composer_background,
                    self.update_available and self.update_available['version'],
                    tuple(self.display_options['mini']), badge, bool((badge or self.update_available) and waiting),
-                   speed, pace, snap['turn'].get('tool_active'), snap['turn'].get('first_wait'),
+                   speed, pace, snap['turn'].get('output_state'), snap['turn'].get('tool_active'), snap['turn'].get('first_wait'),
                    snap['turn'].get('dragon'), snap['turn'].get('basis'),
-                   pace_ink(self.composer_background, snap['lowest_quota']) if pace else None)
+                   pace_ink(self.composer_background, snap['lowest_quota'], self._active_theme()) if pace else None)
             if key == self._strip_paint_key:
                 return
             self._strip_paint_key = key
@@ -1003,7 +1053,7 @@ class QtHUDWindow(QWidget, RuntimeEngine, DialogActions, HUDPainting):
         self._strip_paint_key = None
         self.update_composer_dots(False)
         toast_alive = bool(self._toast_text and time.monotonic() < self._toast_until)
-        self._sync_pulse_timer(bool(self.visible and self.app_active and (snap['header']['pulse'] or toast_alive)))
+        self._sync_pulse_timer(bool(self.visible and self.app_active and ((not self._scene and snap['header']['pulse']) or self._margin_motion or toast_alive)))
         self.update()
 
     # --- Mouse interaction ---
@@ -1294,11 +1344,14 @@ class QtHUDWindow(QWidget, RuntimeEngine, DialogActions, HUDPainting):
             self.selector._populate(self.selector._search.text())
         self.draw()
 
-    def show_settings(self):
+    def _update_settings(self):
         if self.settings_dialog is None:
             from update_panel import Settings
             self.settings_dialog = Settings(self)
-        self.settings_dialog.present()
+        return self.settings_dialog
+
+    def show_settings(self):
+        self._update_settings().present()
 
     def show_updates(self):
         self.show_settings()
@@ -1358,6 +1411,8 @@ class QtHUDWindow(QWidget, RuntimeEngine, DialogActions, HUDPainting):
             self._morph_to_state('pill')
 
     def reset_account(self):
+        if self._scene:
+            self._scene = type(self._scene)()
         self._idle_frame = None
         self._ready_sections = (False, False, False, 0)
         self.context_open = False
@@ -1382,10 +1437,12 @@ class QtHUDWindow(QWidget, RuntimeEngine, DialogActions, HUDPainting):
             self._watch_dialog = ModelPanel(self)
         self._watch_dialog.present(probe, centered)
 
-    def build_status_payload(self, geometry_str=''):
-        value = super().build_status_payload(geometry_str)
+    def build_status_payload(self, geometry_str='', *, watch=None):
+        if watch is None:
+            watch = visible_watch(self)
+        value = super().build_status_payload(geometry_str, watch=watch)
         auto = self.auto_probe
-        latest = self._latest_probe()
+        latest = self._latest_probe(watch)
         value['available_version'] = self.update_available['version'] if self.update_available else None
         value['auto_probe'] = dict(mode=auto.mode, retries=0, rejected_retries_per_sample=1,
                                    samples_per_probe=PROBE_COUNT,
@@ -1411,14 +1468,15 @@ class QtHUDWindow(QWidget, RuntimeEngine, DialogActions, HUDPainting):
                                bounds=[g.x(), g.y(), g.width(), g.height()])
         return value
 
-    def _latest_probe(self):
+    def _latest_probe(self, watch=None):
         # 已确认会话可回看独立抽检。若仍在切换或有同名歧义，不能沿用上一条对话的灯。
         if self.loading or self.error:
             if not self.thread or self.thread != self.load_target:
                 return None
             if self.follow and self.thread != self.confirmed_thread:
                 return None
-        watch = visible_watch(self)
+        if watch is None:
+            watch = visible_watch(self)
         # 自定义目标与本轮模型不同，只在明细展示，不能给当前对话亮错灯。
         if watch.get('turn'):
             model = watch.get('probe_model')
@@ -1436,6 +1494,47 @@ class QtHUDWindow(QWidget, RuntimeEngine, DialogActions, HUDPainting):
         with QPainter(self) as p:
             self._paint_frame(p, event)
 
+    def _paint_scene(self, p, event, w, h, snap, theme):
+        scene = self._scene
+        # Tick repaints only the previous overlay bounds. Never replace hit regions on a tick.
+        dirty = event.region()
+        if (scene.layer is not None and scene.bounds == self.rect()
+                and scene.layer.devicePixelRatio() == p.deviceTransform().m11()
+                and scene.widget_scale == self.render_scale and dirty.subtracted(scene.region).isEmpty()):
+            scene.paint(p, dirty)
+            return
+        scene.begin(self.display_options, snap, w, h, p.deviceTransform().m11(), self.render_scale)
+        self._hit_regions.clear()
+        self._compaction_rect = self._activity_box = None
+        painter_type = steam.StampedPainter if self.skin=='industrial' else QPainter
+        if self.skin=='industrial':
+            source=(self.thread,self._display_state,self.display_options.get('rate_mode'))
+            if source!=scene.source:
+                scene.drums=steam.DrumRollState()
+                scene.clocks.clear()
+                scene.source=source
+        with painter_type(scene.layer) as layer:
+            layer.setRenderHints(p.renderHints())
+            if self.skin == "forest":
+                layer.setRenderHint(QPainter.Antialiasing, False)
+            if self._display_state == 'pill' or h < 72:
+                self._paint_pill(layer, w, h, snap, theme)
+            elif self._display_state == 'compact':
+                self._paint_compact(layer, w, h, snap, theme)
+            else:
+                self._paint_expanded(layer, w, h, snap, theme)
+        scene.paint(p)
+        if scene.running() and self.visible and self.app_active:
+            interval = 75 if self.skin == 'forest' else 66
+            if self.skin=='industrial' and scene.last<scene.fast_until:
+                interval=16
+            if self._activity_timer.interval() != interval:
+                self._activity_timer.setInterval(interval)
+            if not self._activity_timer.isActive():
+                self._activity_timer.start()
+        else:
+            self._activity_timer.stop()
+
     def _paint_frame(self, p, event):
         p.setRenderHint(QPainter.Antialiasing, True)
         p.setRenderHint(QPainter.TextAntialiasing, True)
@@ -1446,18 +1545,28 @@ class QtHUDWindow(QWidget, RuntimeEngine, DialogActions, HUDPainting):
         snap = self._paint_snapshot
         theme = self._active_theme()
 
+        if self._scene:
+            if self.skin=='forest' and not (self.composer_strip and self._display_state=='pill'):
+                p.setRenderHint(QPainter.Antialiasing,False)
+            if not (self.composer_strip and self._display_state == 'pill'):
+                self._paint_scene(p, event, w, h, snap, theme)
+                return
+            theme = hud_theme('obsidian')
+
         # A clipped pulse must preserve all existing interaction regions.
         if (self._hit_regions and not self._toast_text and not (self.composer_strip and self._display_state == 'pill')
                 and self._morph_anim.state() == QVariantAnimation.Stopped
-                and self._pulse_rect().adjusted(-1, -1, 1, 1).contains(event.rect())):
+                and event.region().subtracted(self._pulse_region()).isEmpty()):
             x, y, radius = {'expanded': (20, 23, 16), 'compact': (18, 22, 14),
                             'pill': (19, h/2, h/2)}[self._display_state]
             self._draw_card_shell(p, w, h, radius, theme)
+            if self._margin_motion:
+                skin_art.margin_effect(p, w, h, theme, time.monotonic())
             self._draw_status_dot(p, x, y, self._tone_color(theme, snap['header']['status_tone']),
                                   snap['header']['pulse'])
             return
         b = self._activity_box
-        if b and (snap['turn'].get('tool_active') or snap['turn'].get('first_wait')) and self._morph_anim.state() == QVariantAnimation.Stopped:
+        if b and (self._spinning_rate(snap) or snap['turn'].get('tool_active') or snap['turn'].get('first_wait') or snap['turn'].get('output_state')) and self._morph_anim.state() == QVariantAnimation.Stopped:
             dirty = QRectF(b.x()*scale,b.y()*scale,b.width()*scale,b.height()*scale).toAlignedRect()
             if dirty.contains(event.rect()):
                 if self.composer_strip and self._display_state == 'pill':
@@ -1466,7 +1575,10 @@ class QtHUDWindow(QWidget, RuntimeEngine, DialogActions, HUDPainting):
                     p.fillRect(b,bg)
                 else:
                     self._draw_card_shell(p,w,h,14,theme)
-                self._paint_activity(p,b.left(),b.center().y(),b.width(),theme,snap['turn'])
+                if self._spinning_rate(snap):
+                    self._inline_drums(p,b)
+                else:
+                    self._paint_activity(p,b.left(),b.center().y(),b.width(),theme,snap['turn'])
                 return
         self._activity_box = None
         self._hit_regions.clear()
@@ -1482,10 +1594,12 @@ class QtHUDWindow(QWidget, RuntimeEngine, DialogActions, HUDPainting):
         else:
             self._paint_expanded(p, w, h, snap, theme)
 
+        if self._margin_motion and self._display_state != 'pill':
+            skin_art.margin_effect(p, w, h, theme, time.monotonic())
         if self._activity_box and self.visible and self.app_active:
             # 首包小头像每秒约 6 帧。工具扳手和呼吸环保持原来的刷新频率。
-            portrait = snap['turn'].get('first_wait') and self.display_options.get('wait_style','dragon') == 'dragon'
-            interval = 160 if portrait else 66
+            portrait = self.skin!='industrial' and snap['turn'].get('first_wait') and self.display_options.get('wait_style','dragon') == 'dragon'
+            interval = 160 if portrait or snap['turn'].get('output_state') else 66
             if self._activity_timer.interval() != interval:
                 self._activity_timer.setInterval(interval)
             if not self._activity_timer.isActive():

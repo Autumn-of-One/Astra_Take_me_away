@@ -3,12 +3,13 @@ import os
 from pathlib import Path
 import sys
 import release
+import modelbank_pipe
 from runtime import capture_command
 from local_io import write_json_atomic
 from PySide6.QtCore import QTimer, Qt
 from PySide6.QtTest import QTest
 from context_mix import local_encoder
-from dubias_local import NODE, CLI
+from dubias_local import TOOLS
 
 
 def observe(hud, root):
@@ -16,7 +17,7 @@ def observe(hud, root):
     encoder = bool(local_encoder())
     backend, command = capture_command()
     capture = backend == 'bundled' and Path(command[0]).is_file()
-    modelbank = (NODE.parent/'modelbank.cjs').is_file()
+    modelbank = callable(modelbank_pipe.browser_paths)
 
     def choose(box, value):
         index = box.findData(value)
@@ -24,8 +25,12 @@ def observe(hud, root):
             raise AssertionError(f'Missing option: {value}')
         box.setFocus()
         QTest.keyClick(box, Qt.Key_Home)
-        for _ in range(index):
+        # Group headings are disabled items. Navigate selectable rows, not raw indexes.
+        for _ in range(box.count()):
+            if box.currentData() == value:
+                return
             QTest.keyClick(box, Qt.Key_Down)
+        raise AssertionError(f'Could not select: {value}')
 
     def tick():
         request = root/'click.txt'
@@ -36,14 +41,22 @@ def observe(hud, root):
                 choose(dialog.theme, 'forest')
             elif action == 'english':
                 choose(dialog.language_box, 'en')
+            elif action == 'join-beta':
+                from PySide6.QtWidgets import QApplication, QPushButton
+                def consent():
+                    prompt = QApplication.activeModalWidget()
+                    button = next(b for b in prompt.findChildren(QPushButton) if b.text() == 'Join beta')
+                    QTest.mouseClick(button, Qt.LeftButton)
+                QTimer.singleShot(50, consent)
+                QTest.mouseClick(dialog.beta, Qt.LeftButton)
             elif action in ('install', 'refresh'):
                 button = getattr(dialog, action)
                 if button.isVisible() and button.isEnabled():
                     QTest.mouseClick(button, Qt.LeftButton)
         state = dict(pid=os.getpid(), version=release.VERSION, capture=capture, modelbank=modelbank,
-                     language=hud.language, pending_probe=hud.install_reason, status=dialog.status.text(), available=hud.update_available, theme=hud.skin,
+                     language=hud.language, beta=hud.beta_updates, pending_probe=hud.install_reason, status=dialog.status.text(), available=hud.update_available, theme=hud.skin,
                      working=dialog.working, installer=dialog.install.isVisible(), encoder=encoder,
-                     dubias=NODE.is_file() and CLI.is_file(), visible=dialog.isVisible(),
+                     dubias=(TOOLS/'rerank.dll').is_file() and (TOOLS/'shared_detector.bin').is_file(), visible=dialog.isVisible(),
                      qt_only='tkinter' not in sys.modules, offline_rates=bool(hud.price_catalog.state[0]))
         write_json_atomic(root/'state.json', state)
     dialog.poll_state = QTimer(dialog)

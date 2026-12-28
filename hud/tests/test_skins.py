@@ -3,7 +3,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from skins import DEFAULT_SKIN, SKINS, hud_theme, motion_cells, read_preferences, write_preferences
@@ -55,7 +55,7 @@ class SkinTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder)/'ui-settings.json'
             prefs = read_preferences(path)
-            self.assertEqual((prefs['view_mode'], prefs['skin']), ('expanded','system'))
+            self.assertEqual((prefs['view_mode'], prefs['skin']), ('expanded','ocean'))
             self.assertFalse(prefs['minimal'] or prefs['compact'] or prefs['pin'])
             for mode in ('auto','compact','expanded','floating'):
                 write_preferences(path, 'transparent', mode in ('auto','floating'), mode=='compact', view_mode=mode)
@@ -64,21 +64,317 @@ class SkinTests(unittest.TestCase):
             path.write_text('{"minimal":true}')
             self.assertEqual(read_preferences(path)['view_mode'], 'auto')
 
-    def test_system_palettes_are_opaque_and_do_not_change_manual_themes(self):
-        for dark, bg, fg in ((True,'#000000','#ffffff'),(False,'#ffffff','#000000')):
-            with patch('skins.system_dark_mode', return_value=dark):
-                theme = hud_theme('system')
-                self.assertEqual((theme['bg'], theme['surface'], theme['fg']), (bg,bg,fg))
-                self.assertTrue(theme['surface_alpha']==255 and not theme['acrylic'])
-                self.assertEqual(hud_theme('obsidian')['bg'], '#15171b')
-                self.assertEqual(hud_theme('frosted')['bg'], '#f4f5f6')
+    def test_removed_system_skin_never_changes_the_language_selection(self):
+        self.assertNotIn('system', SKINS)
+        self.assertEqual(hud_theme('system'),hud_theme('obsidian'))
+        self.assertEqual(hud_theme('frosted')['bg'], '#f4f5f6')
+        with tempfile.TemporaryDirectory() as folder:
+            f=Path(folder)/'settings.json'
+            f.write_text('{"skin":"system","language":"en"}')
+            self.assertEqual(read_preferences(f)['language'],'en')
+
+    def test_retired_skins_migrate_without_losing_layout_or_custom_colors(self):
+        with tempfile.TemporaryDirectory() as folder:
+            file = Path(folder)/'ui-settings.json'
+            for old, expected in [('sumi','obsidian'), ('celadon','frosted'),
+                                  ('system','obsidian'), ('transparent','transparent')]:
+                data = dict(skin=old, ocean_default_applied=True, view_mode='floating', panel_open=False, scale=1.25,
+                            position=[25,50], position_locked=True, language='en',
+                            display=dict(trend_color='#9972ff'))
+                file.write_text(json.dumps(data))
+                saved = read_preferences(file)
+                self.assertEqual(saved['skin'], expected)
+                for k in ('view_mode','scale','position','panel_open','language'):
+                    self.assertEqual(saved[k], data[k])
+                self.assertTrue(saved['pin'])
+                self.assertEqual(saved['display']['trend_color'], '#9972ff')
+
+    def test_legacy_install_uses_ocean_once_then_follows_saved_choices(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/'ui-settings.json'
+            for old in [*SKINS,'sumi','celadon','system','unknown',None]:
+                with self.subTest(previous=old):
+                    data = dict(view_mode='floating', panel_open=False, position_locked=True,
+                                position=[-80,120], scale=1.25, language='en',
+                                display=dict(full=['trend'], trend_color='#aa1256'))
+                    if old is not None:
+                        data['skin'] = old
+                    path.write_text(json.dumps(data))
+                    before = path.read_bytes()
+                    prefs = read_preferences(path)
+                    self.assertEqual(prefs['skin'],'ocean')
+                    self.assertEqual(path.read_bytes(),before)
+                    self.assertTrue(prefs['pin'])
+                    for key in ('position','scale','language','view_mode','panel_open'):
+                        self.assertEqual(prefs[key],data[key])
+                    self.assertEqual(prefs['display']['full'],['trend'])
+                    for choice in ('forest','transparent','obsidian','ocean','cosmos','cream'):
+                        write_preferences(path,choice,True,False,view_mode='floating')
+                        self.assertTrue(json.loads(path.read_text())['ocean_default_applied'])
+                        self.assertEqual(read_preferences(path)['skin'],choice)
+                        self.assertEqual(read_preferences(path)['language'],'en')
+                        self.assertEqual(read_preferences(path)['display']['trend_color'],'#aa1256')
+
+    def test_ocean_data_colors_tide_progress_and_digit_pitch(self):
+        from skin_ocean import advance, tide_fractions, SEALIFE_GLYPHS
+        from transparent import contrast
+        from hud_model import quota_alert_level
+        t = hud_theme('ocean')
+        self.assertEqual(len({advance(str(n)) for n in range(10)}),1)
+        self.assertEqual(len({SEALIFE_GLYPHS[str(n)] for n in range(10)}),10)
+        for n in (5,7):
+            for percent in (0, 12.5, 50, 93, 100):
+                arcs = tide_fractions(percent,n)
+                self.assertEqual(len(arcs),n)
+                self.assertAlmostEqual(sum(arcs),percent*n/100)
+            self.assertAlmostEqual(tide_fractions(100*(1-4/(24*7)),7)[0],5/6)
+        for gap,level in ((31,'abundant'), (30,'surplus'), (10,'normal'), (-11,'critical'), (-31,'severe')):
+            self.assertEqual(quota_alert_level(gap),level)
+            self.assertGreaterEqual(contrast(t['quota_text'][level], t['bg']),4.5)
+            self.assertGreaterEqual(contrast(t['quota_bar'][level], t['track']),3)
+
+    def test_ocean_timer_runs_counterclockwise_and_tracks_the_remaining_arc(self):
+        from skin_ocean import turtle_angle, tide_fractions
+        for left,expected in ((100,0), (75,-90), (50,-180), (25,-270), (0,-360)):
+            self.assertAlmostEqual(turtle_angle(left),expected)
+        self.assertAlmostEqual(turtle_angle(100*(1-4/168)), -360/42)
+        for count in (5,7):
+            for left in range(101):
+                filled = sum(tide_fractions(left,count))
+                self.assertAlmostEqual((1+turtle_angle(left)/360)*count,filled)
+
+    def test_steam_digit_transitions_and_dial_intervals(self):
+        from skin_industrial import DrumRollState,ROLL_SECONDS,needle_angle,readout_slots,drum_boxes
+        from PySide6.QtCore import QRectF
+        state=DrumRollState()
+        state.sync('42.2',1,True)
+        self.assertFalse(state.slots)
+        state.sync('42.3',2,True)
+        self.assertEqual(set(state.slots),{-1})
+        slot=state.slots[-1]
+        self.assertEqual((slot.previous,slot.target,slot.direction),('2','3',1))
+        state.sync('42.3',2.1,True)
+        self.assertIs(slot,state.slots[-1])
+        self.assertGreater(slot.progress(2.08),0)
+        self.assertAlmostEqual(slot.progress(2+ROLL_SECONDS),1)
+        for text,direction in [('49.9',1),('50.0',1),('48.5',-1),('100.0',1)]:
+            state.sync(text,3,True)
+            self.assertTrue(state.slots)
+            self.assertTrue(all(s.direction==direction for s in state.slots.values()))
+            if text=='50.0': self.assertEqual(set(state.slots),{-1,0,1})
+        state.sync('24.5',4,False)
+        self.assertFalse(state.slots)
+        rect=QRectF(0,0,107,46)
+        self.assertEqual(len({drum_boxes(rect,v)[1] for v in ('9.9','49.9','100.0')}),1)
+        for text in ('6d20h','2h14m','12m 03s','98.6%','350ms','109轮'):
+            self.assertEqual(''.join(ch for _,ch in readout_slots(text)),text.replace(' ',''))
+        for ticks in (5,7):
+            self.assertAlmostEqual(needle_angle(100*(1-1/(ticks*6))),-360/(ticks*6))
+        self.assertEqual([needle_angle(p) for p in (100,75,50,25,0)],[0,-90,-180,-270,-360])
+
+    def test_steam_recorder_dulls_bright_pens_without_replacing_custom_hues(self):
+        from PySide6.QtGui import QColor
+        from skin_industrial import recorder_ink
+        for color in ('#26bd76','#9972ff','#e87520'):
+            source=QColor(color)
+            ink=recorder_ink(color)
+            self.assertAlmostEqual(ink.hslHue(),source.hslHue(),delta=1)
+            self.assertLess(ink.hslSaturation(),source.hslSaturation())
+            self.assertLess(ink.lightness(),source.lightness())
+        self.assertEqual(recorder_ink('#303030').name(),'#303030')
+
+    def test_steam_pen_chatter_is_stable_and_passes_through_samples(self):
+        from skin_industrial import pen_trace
+        readings=((0.,9.),(40.,2.),(80.,11.),(120.,11.))
+        trace=pen_trace(readings)
+        self.assertGreater(trace.elementCount(),120)
+        self.assertEqual(trace,pen_trace(readings))
+        coords=[(trace.elementAt(i).x,trace.elementAt(i).y) for i in range(trace.elementCount())]
+        self.assertTrue(all(a[0]<b[0] for a,b in zip(coords,coords[1:])))
+        for pt in readings:
+            self.assertIn(pt,coords)
+        self.assertTrue(any(y!=11 for x,y in coords if x>80))
+
+    def test_cosmos_true_aspect_and_arc_length_progress(self):
+        from PySide6.QtCore import QRectF,QLineF,QPointF
+        from skin_cosmos import sky_points,lit_chain,BIG_DIPPER_7
+        import math
+        def length(pts):
+            return sum(QLineF(a,b).length() for a,b in zip(pts,pts[1:]))
+        for box in (QRectF(67,25,265,54),QRectF(0,0,88,72),QRectF(0,0,410,54)):
+            for ticks,aspect in ((5,3.068),(7,3.219)):
+                points=sky_points(box,ticks)
+                self.assertEqual(len(points),ticks)
+                xs,ys=[p.x() for p in points],[p.y() for p in points]
+                if ticks==7:
+                    # Undo the rotation and check every relative coordinate, including the bowl.
+                    c,s=math.cos(math.radians(10)),math.sin(math.radians(10))
+                    xs,ys=zip(*[(x*c+y*s,y*c-x*s) for x,y in zip(xs,ys)])
+                    if box.width()==265:
+                        old_length=42*length([QPointF(x*aspect,y) for x,y in BIG_DIPPER_7])
+                        self.assertGreater(length(points),1.19*old_length)
+                        self.assertGreater(points[0].x()-box.left(),58)
+                    for (x,y),(sx,sy) in zip(zip(xs,ys),BIG_DIPPER_7):
+                        self.assertAlmostEqual((x-min(xs))/(max(xs)-min(xs)),sx)
+                        self.assertAlmostEqual((y-min(ys))/(max(ys)-min(ys)),sy)
+                self.assertAlmostEqual((max(xs)-min(xs))/(max(ys)-min(ys)),aspect)
+                self.assertTrue(all(box.contains(p) for p in points))
+                for pct in (None,0,25,50,75,94,99.5,100):
+                    path,n=lit_chain(points,pct)
+                    target=length(points)*(pct or 0)/100
+                    self.assertAlmostEqual(length(path),target)
+                    self.assertEqual(n,sum(length(points[:i])<=target+1e-8 for i in range(1,ticks+1)) if pct else 0)
+                if ticks==7:
+                    self.assertGreater(xs[-2],xs[-1])
+                    self.assertLess(lit_chain(points,99)[0][-1].y(),lit_chain(points,94)[0][-1].y())
+
+    def test_meteors_vary_between_flights_but_not_between_frames(self):
+        from random import Random
+        from PySide6.QtCore import QRectF
+        from skin_cosmos import new_meteor
+        rng=Random(47)
+        band=QRectF(75,25,250,36)
+        flights=[new_meteor(rng,band,0) for _ in range(100)]
+        for field in ('size','duration','opacity','trail'):
+            self.assertGreater(len({getattr(f,field) for f in flights}),90)
+        self.assertTrue(any(f.origin.x()<f.destination.x() for f in flights))
+        self.assertTrue(any(f.origin.x()>f.destination.x() for f in flights))
+        for f in flights:
+            self.assertTrue(.67<=f.size<=1.32)
+            self.assertTrue(68<=f.opacity<=120)
+            self.assertTrue(.75<=f.duration<=1.45)
+            self.assertEqual(f.point(0),f.origin)
+            self.assertEqual(f.point(1),f.destination)
+            self.assertTrue(all(band.contains(f.point(j/20)) for j in range(21)))
+
+    def test_cosmos_spline_flat_extrema_and_monotone_segments(self):
+        from PySide6.QtCore import QPointF
+        from skin_cosmos import slopes,spline
+        for values in ((0,0,0,0), (0,1,99,100), (90,89,5,5,4,110,0),(10,), (2,2,80,82,83)):
+            points=[QPointF(i*10,y) for i,y in enumerate(values)]
+            path,last=spline(points)
+            m=slopes(points)
+            self.assertEqual(last,m[-1])
+            self.assertEqual(path.currentPosition(),points[-1])
+            for i,point in enumerate(points):
+                node = path.elementAt(i*3)
+                self.assertEqual((node.x,node.y),(point.x(),point.y()))
+            for i,(a,b) in enumerate(zip(values,values[1:])):
+                if a==b:
+                    self.assertEqual(m[i:i+2],[0,0])
+                for j in range(101):
+                    f=j/100
+                    y=(1-f)**3*a+3*(1-f)**2*f*(a+m[i]*10/3)+3*(1-f)*f*f*(b-m[i+1]*10/3)+f**3*b
+                    self.assertLessEqual(min(a,b)-1e-8,y)
+                    self.assertLessEqual(y,max(a,b)+1e-8)
+
+    def test_comet_arc_samples_follow_a_sharp_turn_at_uniform_distance(self):
+        from math import hypot
+        from PySide6.QtCore import QPointF as P
+        from skin_cosmos import sample_tail_arc
+        for points in ([],[P(3,4)]):
+            self.assertEqual(sample_tail_arc(points,74),[])
+        for points in ([P(0,0),P(20,5)], [P(0,9),P(38,1),P(76,32),P(114,4)]):
+            samples=sample_tail_arc(points,74)
+            self.assertEqual([s[0] for s in samples],[i/18 for i in range(19)])
+            self.assertEqual(samples[0][1],points[-1])
+            steps=[]
+            for i,(_,pos,tangent,normal) in enumerate(samples):
+                for v in (tangent,normal):
+                    self.assertAlmostEqual(hypot(v.x(),v.y()),1)
+                self.assertAlmostEqual(P.dotProduct(tangent,normal),0)
+                if i:
+                    delta=samples[i-1][1]-pos
+                    self.assertGreater(delta.x(),0)
+                    steps.append(hypot(delta.x(),delta.y()))
+            self.assertLess(max(steps)/min(steps),1.1)
+
+    def test_cosmos_digit_pitch_time_and_band_contrast(self):
+        from skin_cosmos import advance,dial_arcs,CONSTELLATION_SEGMENTS
+        from transparent import contrast
+        t=hud_theme('cosmos')
+        self.assertGreaterEqual(contrast(t['quota_ring'],t['track']),3)
+        self.assertLess(contrast(t['quota_ring'],t['bg']),contrast(t['green'],t['bg']))
+        self.assertGreaterEqual(contrast(t['series1'],t['track']),3)
+        self.assertLess(contrast(t['series1'],t['bg']),contrast(t['green'],t['bg']))
+        self.assertTrue(set('0123456789~')<=set(CONSTELLATION_SEGMENTS))
+        self.assertEqual({advance(i) for i in '0123456789'},{.62})
+        self.assertEqual(advance('.'),.26)
+        for n in (5,7):
+            for pct in (0,25,50,94,100):
+                arcs=list(dial_arcs(pct,n))
+                self.assertEqual(len(arcs),n)
+                self.assertAlmostEqual(sum(1-a[2] for a in arcs),pct*n/100)
+        self.assertAlmostEqual(next(dial_arcs(100*(1-4/168),7))[2],1/6)
+        for level,color in t['quota_text'].items():
+            self.assertGreaterEqual(contrast(color,t['surface']),4.5)
+            self.assertGreaterEqual(contrast(t['quota_bar'][level],t['track']),3)
+
+    def test_ocean_depth_tracks_visible_modules_and_keeps_quota_legible(self):
+        from hud_model import detail_layout
+        from skin_ocean import COST_INSET, depth_stops
+        from transparent import contrast
+        theme = hud_theme('ocean')
+        self.assertGreaterEqual(contrast(theme['fg'],theme['tide_water']), 7)
+        self.assertGreaterEqual(contrast(theme['tide_ring'], '#d4ebf5'), 3)
+        for pair in theme['water_cards']:
+            for color in pair:
+                for token in ('fg', 'muted', 'accent'):
+                    self.assertGreaterEqual(contrast(color,theme[token]),4.5,(color,token))
+        for hidden in ((), ('context',), ('trend','timing'), ('cost',), ('quota',), ('quota','cost')):
+            layout = detail_layout(2,False,True,has_context=True,hidden=hidden,cost_inset=COST_INSET)
+            middle, reef, sand = depth_stops(layout.height,layout,False)
+            self.assertLessEqual(39,middle)
+            self.assertLessEqual(middle,reef)
+            self.assertLessEqual(reef,sand)
+            if layout.cost_title.height:
+                self.assertEqual(sand + COST_INSET, layout.cost_title.top)
+                self.assertLess(sand, layout.amounts.top)
+            else:
+                self.assertEqual(sand,layout.height-10)
+
+    def test_sticker_contrast_on_every_card(self):
+        from transparent import contrast
+        t = hud_theme('pop')
+        self.assertEqual(len(set(t['stickers'])),4)
+        for fill in t['stickers']:
+            self.assertGreaterEqual(contrast(fill,t['surface']),1.12)
+            for key in ('fg','muted','faint','accent','ok','live','warn','danger'):
+                self.assertGreaterEqual(contrast(fill,t[key]),4.5, (fill,key))
 
     def test_all_modern_and_classic_skins_have_complete_tokens(self):
-        for key in ('system', 'obsidian', 'frosted', 'transparent', 'cream', 'forest'):
+        self.assertEqual(set(SKINS), {'ocean','cosmos','transparent','obsidian','frosted',
+                                      'cream','forest','cyber','industrial','pop'})
+        for key in SKINS:
             self.assertIn(key, SKINS)
             theme = hud_theme(key)
-            for token in ('bg', 'surface', 'tile', 'border', 'fg', 'muted', 'faint', 'dim', 'accent', 'live', 'warn', 'danger'):
+            for token in ('shell','tile_style','digit_style','chart_style','gauge_style','numeric','chip_style','icon_style','bg', 'surface', 'tile', 'border', 'fg', 'muted', 'faint', 'dim', 'accent', 'live', 'warn', 'danger'):
                 self.assertIn(token, theme, (key, token))
+
+    def test_theme_contrast_and_priority(self):
+        from hud_model import quota_color, trend_color
+        from transparent import contrast, luminance, mix
+        for name in SKINS:
+            with self.subTest(name=name):
+                t = hud_theme(name)
+                tile = mix(t['tile'], t['surface'], t['tile_alpha']/255)
+                self.assertGreaterEqual(contrast(tile,t['surface']), 1.12)
+                for key in ('fg','muted','faint','accent','ok','live','warn','danger'):
+                    for bg in ('surface','tile'):
+                        self.assertGreaterEqual(contrast(t[key], t[bg]), 4.5, (key,bg))
+                for key in ('green','series2','series3'):
+                    self.assertGreaterEqual(contrast(t[key],t['track']), 3)
+                for gap in range(-100,101):
+                    color = quota_color(gap,t['dark'],t.get('quota'))
+                    self.assertGreaterEqual(contrast(color,t['surface']),4.5,gap)
+                    self.assertGreaterEqual(contrast(color,t['track']),3,gap)
+                if t['dark']:
+                    self.assertGreater(luminance(quota_color(40,True,t.get('quota'))),
+                                       luminance(quota_color(20,True,t.get('quota'))))
+                for key in ('trend_color','ring_color','render_color','wrench_color'):
+                    self.assertEqual(trend_color({},t,key),t['green'])
+                    self.assertEqual(trend_color({key:'theme'},t,key),t['accent'])
+                    self.assertEqual(trend_color({key:'#26bd76'},t,key),'#26bd76')
 
     def test_scale_survives_restart_and_migrates_old_preferences(self):
         with tempfile.TemporaryDirectory() as folder:

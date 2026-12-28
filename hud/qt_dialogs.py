@@ -11,6 +11,7 @@ from PySide6.QtGui import (
     QActionGroup,
     QColor,
     QDesktopServices,
+    QCursor,
     QFont,
     QFontMetricsF,
     QPainter,
@@ -22,6 +23,7 @@ from PySide6.QtWidgets import (
     QButtonGroup,
     QColorDialog,
     QDialog,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -31,18 +33,28 @@ from PySide6.QtWidgets import (
     QMenu,
     QPushButton,
     QScrollArea,
+    QToolTip,
     QSpinBox,
+    QStackedWidget,
+    QStyledItemDelegate,
+    QStyle,
     QVBoxLayout,
     QWidget,
     QWidgetAction,
 )
 
+from skin_art import dialog_edge
+from qt_controls import GITHUB_LIGHT, GITHUB_DARK, apply_skin_controls, TabButton, HelpDot, Switch, ThemeCheckBox, control_styles, setting_row, swatch_icon
 from accounts import GUARD_ACTIONS, GUARD_PERIODS, POLL_SECONDS
 from hud_model import (COMPACTION_LIMITS, MAX_COMPACTION_LIMIT, DISPLAY_GROUPS, GREEN, PACE_LABELS, PHRASE_LIMIT, VIEW_MODES,
-                       display_options, quota_color, trend_color)
+                       display_options, quota_alert_level, quota_color, short_duration, trend_color)
 from native_window import configure_hwnd
-from skins import SKINS
-from ui_language import LANGUAGES
+from durable import read_snapshot
+from skins import SKINS, SKIN_GROUPS
+import skin_ocean as ocean
+import skin_cosmos as cosmos
+import skin_forest as forest
+import skin_industrial as steam
 import release
 
 from qt_painters import _qcolor
@@ -65,6 +77,7 @@ class _TooltipBubble(QWidget):
         self._bg = '#0f1114'
         self._fg = '#f2f3f5'
         self._border = '#3a3f46'
+        self._radius = 7
         font = QFont('Microsoft YaHei UI')
         font.setPixelSize(12)
         self.setFont(font)
@@ -78,6 +91,7 @@ class _TooltipBubble(QWidget):
         self._bg = theme.get('tooltip_bg', '#0f1114')
         self._fg = '#f2f3f5'
         self._border = theme.get('border', '#ffffff')
+        self._radius = 4 if theme.get('shell') in ('chamfer','industrial') else 7
         screen = QApplication.screenAt(anchor_global) or QApplication.primaryScreen()
         avail = screen.availableGeometry().adjusted(6, 6, -6, -6)
         fm = QFontMetricsF(self.font())
@@ -123,13 +137,44 @@ class _TooltipBubble(QWidget):
         p.setRenderHint(QPainter.TextAntialiasing, True)
         rect = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
         path = QPainterPath()
-        path.addRoundedRect(rect, 7.0, 7.0)
+        path.addRoundedRect(rect, self._radius, self._radius)
         p.fillPath(path, _qcolor(self._bg, 236))
         p.setPen(QPen(_qcolor(self._border, 46), 1.0))
         p.drawPath(path)
         p.setFont(self.font())
         p.setPen(QColor(self._fg))
         p.drawText(QRectF(10, 7, self.width()-20, self.height()-14), self._flags, self._text)
+
+
+class _ChatRow(QStyledItemDelegate):
+    # 只绘制可见行，不给整个会话目录创建子控件。
+    def paint(self, painter, option, index):
+        if not index.data(Qt.UserRole):
+            return super().paint(painter, option, index)
+        title, _, caption = index.data().rpartition('\n')
+        t = self.parent().window()._theme
+        painter.save()
+        rect = option.rect.adjusted(1, 1, -1, -1)
+        if option.state & (QStyle.State_Selected | QStyle.State_MouseOver):
+            painter.setBrush(QColor(t['tile']))
+            painter.setPen(Qt.NoPen)
+            painter.drawRoundedRect(QRectF(rect), 6, 6)
+        rect.adjust(9, 4, -9, -4)
+        font = QFont('Microsoft YaHei UI')
+        for i, (text, size, ink) in enumerate(((title, 13, 'fg'), (caption, 11, 'muted'))):
+            font.setPixelSize(size)
+            painter.setFont(font)
+            painter.setPen(QColor(t[ink]))
+            row = rect.adjusted(0, i*19, 0, 0)
+            row.setHeight(19)
+            painter.drawText(row, Qt.AlignVCenter, QFontMetricsF(font).elidedText(text, Qt.ElideRight, row.width()))
+        painter.restore()
+
+    def sizeHint(self, option, index):
+        size = super().sizeHint(option, index)
+        size.setHeight(48)
+        size.setWidth(0)
+        return size
 
 
 class _ChatPickerDialog(QWidget):
@@ -142,6 +187,10 @@ class _ChatPickerDialog(QWidget):
         self._theme = theme
         self.ui = parent.ui
         self._sessions = list(sessions)
+        self._durable = {ident: dict(name=name) for ident, name in parent.durable_sessions.items()}
+        for ident in parent.ipc.get('durable_ids', ()):
+            self._durable.setdefault(ident, dict(name=ident[:8]))
+        self._snapshot = {}
         self._current = current_thread
         self._follow = follow
         self._on_select = on_select
@@ -165,6 +214,12 @@ class _ChatPickerDialog(QWidget):
         title.setStyleSheet(f"color:{fg}; font-family:'Microsoft YaHei UI'; font-size:13px; font-weight:600; background:transparent;")
         top.addWidget(title)
         top.addStretch(1)
+        self._import_btn = QPushButton('导入快照…')
+        self._import_btn.setToolTip('导入 Durable 会话的只读 JSON 摘要，不会发起请求。')
+        self._import_btn.setStyleSheet(f'color:{accent};border:none;background:transparent;padding:4px')
+        self._import_btn.setCursor(Qt.PointingHandCursor)
+        self._import_btn.clicked.connect(self._import_snapshot)
+        top.addWidget(self._import_btn)
         close_btn = QPushButton('×')
         close_btn.setFixedSize(24, 24)
         close_btn.setCursor(Qt.PointingHandCursor)
@@ -187,7 +242,7 @@ class _ChatPickerDialog(QWidget):
         root.addWidget(self._follow_btn)
 
         self._search = QLineEdit()
-        self._search.setPlaceholderText('搜索对话标题或 ID…')
+        self._search.setPlaceholderText('搜索标题、项目或 ID…')
         self._search.setStyleSheet(
             f"QLineEdit{{color:{fg};background:{tile};border:1px solid {border_rgba};border-radius:8px;"
             f"padding:6px 10px;font-family:'Microsoft YaHei UI';font-size:12px;}}"
@@ -197,6 +252,8 @@ class _ChatPickerDialog(QWidget):
         root.addWidget(self._search)
 
         self._list = QListWidget()
+        self._list.setItemDelegate(_ChatRow(self._list))
+        self._list.setUniformItemSizes(True)
         self._list.setCursor(Qt.PointingHandCursor)
         self._list.setStyleSheet(
             f"QListWidget{{background:transparent;border:none;outline:none;color:{fg};font-family:'Microsoft YaHei UI';font-size:12px;}}"
@@ -207,26 +264,65 @@ class _ChatPickerDialog(QWidget):
         self._list.itemClicked.connect(self._pick_item)
         root.addWidget(self._list, 1)
 
-        hint = QLabel('单击任意对话即固定；按 Esc 关闭')
-        hint.setStyleSheet(f"color:{muted}; font-family:'Microsoft YaHei UI'; font-size:10.5px; background:transparent;")
-        root.addWidget(hint)
+        self._details = QLabel()
+        self._details.setTextFormat(Qt.PlainText)
+        self._details.setWordWrap(True)
+        self._details.setStyleSheet(f'color:{muted}; background:transparent; font-size:12px;')
+        self._details.hide()
+        root.addWidget(self._details)
+        self._list.setToolTip('本地对话可固定，Durable 仅查看摘要。')
         self.ui.apply(self)
         self._populate('')
+        filename = os.environ.get('ASTRA_DURABLE_SNAPSHOT')
+        if filename and not parent.account_boundary.generation:
+            self._load_snapshot(filename)
+
+    def _import_snapshot(self):
+        filename, _ = QFileDialog.getOpenFileName(self, self.ui('导入快照…'), '', 'JSON (*.json)')
+        if filename and self.isVisible():
+            self._load_snapshot(filename)
+
+    def _load_snapshot(self, filename):
+        try:
+            self._snapshot = read_snapshot(filename)
+        except (OSError, ValueError, OverflowError, RecursionError):
+            self._snapshot = {}
+            message = '快照不可用，请选择 256 KiB 以内的 Durable JSON 文件。'
+        else:
+            message = '已载入只读快照 · 不包含实时用量'
+        self._populate(self._search.text())
+        self.ui.set(self._details, message)
+        self._details.show()
 
     def _populate(self, query):
         self._list.clear()
+        self._details.hide()
         q = (query or '').strip().casefold()
-        for row in self._sessions:
+        # 远端条目永不送入本地绑定路径，UUID 相同也不会覆盖本地对话。
+        remote = {**self._durable, **self._snapshot}
+        for row in [*self._sessions, *(dict(item, id='durable/'+ident) for ident,item in remote.items())]:
             ident = str(row.get('id', ''))
-            name = str(row.get('name') or ident[:18])
-            if q and q not in name.casefold() and q not in ident.casefold():
+            durable = ident.startswith('durable/')
+            short = ident.split('/')[-1][:8]
+            project = row.get('project', '')
+            name = str(row.get('name') or short)
+            if project and name == ident[:18]:
+                name = project
+            if q and not any(q in word.casefold() for word in (name,ident,project,*row.get('aliases',())) if isinstance(word,str)):
                 continue
-            badge = self.ui('  · 当前') if ident == self._current else ''
-            item = QListWidgetItem(f'{name}   [{ident[:8]}]{badge}')
+            if durable:
+                caption = self.ui('Durable · 只读') + '  ·  ' + short
+            else:
+                caption = short + (self.ui('  · 当前') if ident == self._current else '')
+            if project and project != name:
+                caption += '  ·  ' + project
+            item = QListWidgetItem(f'{name}\n{caption}')
             item.setData(Qt.UserRole, ident)
+            if durable:
+                item.setData(Qt.UserRole + 1, row)
             self._list.addItem(item)
         if self._list.count() == 0:
-            empty = QListWidgetItem(self.ui('暂无匹配的本地对话记录'))
+            empty = QListWidgetItem(self.ui('暂无匹配 · 可导入 Durable 快照'))
             empty.setFlags(Qt.NoItemFlags)
             self._list.addItem(empty)
 
@@ -235,7 +331,24 @@ class _ChatPickerDialog(QWidget):
 
     def _pick_item(self, item):
         ident = item.data(Qt.UserRole)
-        if ident:
+        if ident and ident.startswith('durable/'):
+            row = item.data(Qt.UserRole + 1)
+            fields = [self.ui('Durable · 只读'), ident.split('/')[-1][:8]]
+            if row.get('model'):
+                fields.append(row['model'])
+            if row.get('effort'):
+                fields.append(row['effort'])
+            if row.get('updated'):
+                fields.append(time.strftime('%Y-%m-%d %H:%M', time.localtime(row['updated'])))
+                if time.time() - row['updated'] > 86400:
+                    fields.append(self.ui('历史快照'))
+            elif ident.split('/')[-1] in self._snapshot:
+                fields.append(self.ui('时间未知'))
+            if row.get('duration') is not None:
+                fields.append(self.ui('本轮用时') + ' ' + short_duration(row['duration']))
+            self._details.setText(' · '.join(fields) + '\n' + self.ui('仅会话信息，无本地用量，不能计算速率或费用。'))
+            self._details.show()
+        elif ident:
             self._queue_choice(ident)
 
     def _queue_choice(self, ident):
@@ -276,7 +389,8 @@ class _ChatPickerDialog(QWidget):
         p.setRenderHint(QPainter.Antialiasing, True)
         rect = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
         path = QPainterPath()
-        path.addRoundedRect(rect, 14.0, 14.0)
+        radius = 4 if self._theme['shell'] in ('chamfer','industrial') else 14
+        path.addRoundedRect(rect, radius, radius)
         p.fillPath(path, _qcolor(self._theme['surface'], 242))
         p.setPen(QPen(_qcolor(self._theme['border'], max(42, self._theme['border_alpha'])), 1.0))
         p.drawPath(path)
@@ -310,7 +424,8 @@ class _ScrollableSettings(QDialog):
 
     def scroll_style(self, t):
         return f"""
-            QScrollArea, QScrollArea > QWidget, QScrollArea > QWidget > QWidget {{background:{t['surface']}}}
+            QScrollArea,
+    QToolTip, QScrollArea > QWidget, QScrollArea > QWidget > QWidget {{background:{t['surface']}}}
             QScrollBar:vertical {{width:10px;background:{t['tile']};border:none}}
             QScrollBar::handle:vertical {{background:{t['muted']};min-height:24px;border-radius:5px}}
             QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{height:0}}
@@ -349,6 +464,8 @@ class _ScrollableSettings(QDialog):
         if content_h < 0:
             content_h = self.body.sizeHint().height()
         natural = content_h + self.layout().spacing() + self.footer.sizeHint().height()
+        for i in range(self.layout().indexOf(self.scroll)):
+            natural += self.layout().itemAt(i).sizeHint().height() + self.layout().spacing()
         self.resize(width, natural)
         self.showNormal()
         # Windows 初次显示前返回的标题栏高度可能为零，必须使用显示后的外框尺寸。
@@ -366,8 +483,13 @@ class QuotaGuardDialog(_ScrollableSettings):
         body = self.body
         title = QLabel('额度重置后自动发送')
         title.setObjectName('title')
-        body.addWidget(title)
-        body.addWidget(QLabel('仅限本机 ChatGPT 订阅。浮窗收起后仍生效。'))
+        header = QHBoxLayout()
+        header.addWidget(title)
+        header.addWidget(HelpDot('仅限本机 ChatGPT 订阅。浮窗收起后仍生效。\n首次读数只作对照。更换账号后自动关闭。\n'
+                                 'HELLO 单独发送一条消息。独立抽检并发请求 3 次，含补测最多 6 次。两者均消耗额度，不发送当前聊天正文。'
+                                 '\n同时到点只执行一次，优先抽检。超过重置时间 10 分钟不再补发。', '额度守护'))
+        header.addStretch()
+        body.addLayout(header)
         for period, label in GUARD_PERIODS.items():
             body.addSpacing(5)
             row = QHBoxLayout()
@@ -382,6 +504,9 @@ class QuotaGuardDialog(_ScrollableSettings):
             group = QButtonGroup(self)
             for mode, text in GUARD_ACTIONS.items():
                 button = QPushButton(text)
+                button.setObjectName('segment')
+                button.setEnabled(not hud._demo_mode)
+                button.clicked.connect(self.sync_intervals)
                 button.setAccessibleName(label + '额度 · ' + text)
                 button.setCursor(Qt.PointingHandCursor)
                 button.setCheckable(True)
@@ -395,6 +520,7 @@ class QuotaGuardDialog(_ScrollableSettings):
         name = QLabel('额度轮询间隔')
         name.setObjectName('name')
         row.addWidget(name)
+        row.addWidget(HelpDot('开启任一周期后查询订阅额度，检测到提前重置即执行。', '额度轮询间隔'))
         row.addStretch()
         self.poll_status = QLabel()
         row.addWidget(self.poll_status)
@@ -407,19 +533,11 @@ class QuotaGuardDialog(_ScrollableSettings):
             button.setCursor(Qt.PointingHandCursor)
             button.setAutoDefault(False)
             button.setCheckable(True)
-            button.setStyleSheet('padding:6px 3px')
+            button.setObjectName('segment')
             self.intervals.addButton(button, seconds)
             row.addWidget(button, 1)
         body.addLayout(row)
-        polling_hint = QLabel('开启任一周期后查询订阅额度，检测到提前重置即执行。')
-        polling_hint.setWordWrap(True)
-        body.addWidget(polling_hint)
-        body.addSpacing(5)
-        info = QLabel('HELLO 单独发送一条消息。独立抽检并发请求 3 次，含补测最多 6 次。两者均消耗额度，不发送当前聊天正文。'
-                      '\n\n同时到点只执行一次，优先抽检。超过重置时间 10 分钟不再补发。')
-        info.setObjectName('info')
-        info.setWordWrap(True)
-        body.addWidget(info)
+        body.addWidget(QLabel('自动发送会消耗额度。'))
         self.status = QLabel()
         self.status.setTextFormat(Qt.PlainText)
         self.status.setWordWrap(True)
@@ -430,9 +548,15 @@ class QuotaGuardDialog(_ScrollableSettings):
         self.save_button = QPushButton('保存设置')
         self.save_button.setObjectName('save')
         self.save_button.clicked.connect(self.apply)
+        self.save_button.setEnabled(not hud._demo_mode)
         footer.addStretch()
         footer.addWidget(cancel)
         footer.addWidget(self.save_button)
+
+    def sync_intervals(self):
+        enabled = any(b.isChecked() for (_, mode), b in self.buttons.items() if mode != 'off')
+        for button in self.intervals.buttons():
+            button.setEnabled(enabled and not self.hud._demo_mode)
 
     def refresh(self):
         auto = self.hud.auto_probe
@@ -441,7 +565,7 @@ class QuotaGuardDialog(_ScrollableSettings):
         for period, label in self.times.items():
             at = guard.due.get(period) or rows.get(period)
             if type(at) in (float, int) and 0 < at <= time.time()+period*60+60:
-                text = time.strftime('%m/%d %H:%M:%S 重置', time.localtime(at))
+                text = time.strftime('%m/%d %H:%M 重置', time.localtime(at))
             else:
                 text = '等待该周期的额度快照'
             self.ui.set(label, text)
@@ -455,28 +579,21 @@ class QuotaGuardDialog(_ScrollableSettings):
             else:
                 hint = '正在查询订阅额度…'
         self.ui.set(self.poll_status, hint)
-        note = guard.error or poller.error or guard.message or '首次读数只作对照。更换账号后自动关闭。'
+        note = guard.error or poller.error or guard.message or ''
         if auto.guard_batch:
             note = auto.guard_batch[2] + ' · ' + ('正在发送 HELLO' if auto.sending_hello else '正在独立抽检')
         self.ui.set(self.status, '预览模式 · 不发送请求' if auto.demo else note)
+        self.status.setVisible(bool(note) or auto.demo)
 
     def apply_theme(self):
         t = self.hud._active_theme()
-        accent = QColor(t['accent'])
-        tint = f'rgba({accent.red()},{accent.green()},{accent.blue()},0.14)'
-        ink = '#111317' if accent.lightnessF() > .5 else '#ffffff'
         self.setStyleSheet(self.scroll_style(t) + f"""
-            QDialog {{background:{t['surface']}}}
+            QDialog {{background:{t['surface']};{dialog_edge(t)}}}
             QLabel, QPushButton {{font:12px 'Microsoft YaHei UI';color:{t['muted']}}}
             QLabel#title {{font-size:15px;font-weight:600;color:{t['fg']}}}
             QLabel#name {{font-size:13px;font-weight:600;color:{t['fg']}}}
-            QLabel#info {{color:{t['muted']};padding:2px 0}}
-            QPushButton {{padding:7px 13px;background:transparent;border:1px solid {t['dim']};border-radius:6px}}
-            QPushButton:checked {{background:{tint};border-color:{t['accent']};color:{t['accent']}}}
-            QPushButton:hover, QPushButton:focus {{border-color:{t['accent']}}}
-            QPushButton:checked:focus {{border-color:{t['fg']}}}
-            QPushButton#save {{background:{t['accent']};border-color:{t['accent']};color:{ink};font-weight:600}}
-        """)
+        """ + control_styles(t))
+        apply_skin_controls(self,t)
 
     def apply(self):
         modes = {p: m for (p, m), button in self.buttons.items() if button.isChecked()}
@@ -491,6 +608,7 @@ class QuotaGuardDialog(_ScrollableSettings):
         self.intervals.button(self.hud.auto_probe.guard.interval).setChecked(True)
         for p, mode in self.hud.auto_probe.guard.modes.items():
             self.buttons[p, mode].setChecked(True)
+        self.sync_intervals()
         self.refresh()
         self.apply_theme()
         self.show_beside_hud(bottom=True)
@@ -501,20 +619,46 @@ class DisplayDialog(_ScrollableSettings):
 
     def __init__(self, hud):
         super().__init__(hud, 424, 19, 7)
-        self.setWindowTitle('面板设置')
+        self.setWindowTitle('显示设置')
         self.buttons = {}
         self.fields = {}
         self.dots = []
-        body = self.body
+        # 分类按钮和页脚固定，滚动只影响当前页。
+        tabs = QHBoxLayout()
+        tabs.setContentsMargins(16, 12, 16, 0)
+        tabs.setSpacing(0)
+        self.layout().insertLayout(0, tabs)
+        self.pages = QStackedWidget()
+        self.body.addWidget(self.pages)
+        self.tabs = QButtonGroup(self)
+        sections = []
+        for index, name in enumerate(('显示', '外观', '提醒')):
+            tab = TabButton(name)
+            tab.setObjectName('tab')
+            tab.setCheckable(True)
+            tab.setAutoDefault(False)
+            tab.setCursor(Qt.PointingHandCursor)
+            tabs.addWidget(tab, 1)
+            self.tabs.addButton(tab, index)
+            page = QWidget()
+            layout = QVBoxLayout(page)
+            layout.setContentsMargins(0, 0, 0, 0)
+            layout.setSpacing(9)
+            sections.append(layout)
+            self.pages.addWidget(page)
+        self.tabs.button(0).setChecked(True)
+        self.tabs.idClicked.connect(self.pages.setCurrentIndex)
+        self.pages.currentChanged.connect(lambda: self.scroll.verticalScrollBar().setValue(0))
+        body = sections[0]
 
         def heading(title, hint=''):
             row = QHBoxLayout()
             name = QLabel(title)
             name.setObjectName('heading')
             row.addWidget(name)
-            row.addStretch()
             if hint:
-                row.addWidget(QLabel(hint))
+                row.addWidget(HelpDot(hint, title))
+            row.addStretch()
             body.addLayout(row)
             return row
 
@@ -522,9 +666,7 @@ class DisplayDialog(_ScrollableSettings):
             row = QHBoxLayout()
             row.setSpacing(6)
             for key in keys:
-                button = QPushButton()
-                button.setCheckable(True)
-                button.setAutoDefault(False)
+                button = ThemeCheckBox()
                 button.setCursor(Qt.PointingHandCursor)
                 button.setAccessibleName(DISPLAY_GROUPS[group][key])
                 button.clicked.connect(lambda checked, g=group, k=key: self.toggle(g, k, checked))
@@ -532,22 +674,25 @@ class DisplayDialog(_ScrollableSettings):
                 row.addWidget(button, 1)
             body.addLayout(row)
 
+        self.hover_toggle = Switch(hud, '悬停打开详情面板', hud.set_hover_opens_panel)
+        self.hover_toggle.setEnabled(not hud._demo_mode)
+        body.addLayout(setting_row('悬停打开详情面板', self.hover_toggle))
         self.limit = QPushButton()
         self.limit.setObjectName('limit')
         self.limit.setAutoDefault(False)
         self.limit.clicked.connect(self.unlimit)
-        heading('完整面板').addWidget(self.limit)
+        heading('完整面板', '拖动上下边缘，按上面的顺序优先保留已选模块。').addWidget(self.limit)
         keys = list(DISPLAY_GROUPS['full'])
         choices('full', keys[:3])
         choices('full', keys[3:])
-        body.addWidget(QLabel('拖动上下边缘，按上面的顺序优先保留已选模块。'))
         body.addSpacing(4)
-        heading('小 UI', '输入栏统计条  /  独立悬浮胶囊')
+        heading('输入栏与胶囊', '输入栏统计条和独立悬浮胶囊共用。')
         choices('mini', DISPLAY_GROUPS['mini'])
         body.addSpacing(4)
         heading('精简速率卡')
         choices('card', DISPLAY_GROUPS['card'])
         body.addSpacing(6)
+        body = sections[2]
         heading('上下文压缩提醒', '按本机记录计数，仅提醒')
         limits = QHBoxLayout()
         limits.setSpacing(3)
@@ -567,7 +712,9 @@ class DisplayDialog(_ScrollableSettings):
             for button, change in ((minus, field.stepDown), (plus, field.stepUp)):
                 button.setAccessibleName(title + ' ' + button.text())
                 button.setAutoDefault(False)
-                button.setFixedWidth(23)
+                button.setFixedSize(28, 28)
+                button.setObjectName('bubbleStep')
+                button.setStyleSheet('padding:0;min-height:0;')
                 button.clicked.connect(change)
             limits.addWidget(minus)
             limits.addWidget(field)
@@ -587,7 +734,11 @@ class DisplayDialog(_ScrollableSettings):
             ranges.addWidget(label)
         body.addLayout(ranges)
         body.addSpacing(4)
-        modes = heading('测速方式')
+        body = sections[0]
+        modes = heading('测速方式', '模型均速 · 扣除可识别的工具等待，适合观察生成速度。\n'
+                        '综合吞吐 · 包含工具等待，按整轮时间计算。\n\n'
+                        '输出 600 Token · 整轮 30 秒 · 工具等待 10 秒\n'
+                        '模型均速    600 ÷ (30 − 10) = 30 tok/s\n综合吞吐    600 ÷ 30 = 20 tok/s')
         self.rate_buttons = {}
         for key, title in [('model', '模型均速'), ('total', '综合吞吐')]:
             btn = QPushButton(title)
@@ -595,8 +746,9 @@ class DisplayDialog(_ScrollableSettings):
             btn.setCheckable(True)
             btn.clicked.connect(lambda checked, k=key: self.choose_rate(k))
             self.rate_buttons[key] = btn
+            btn.setObjectName('segment')
             modes.addWidget(btn)
-        body.addWidget(QLabel('模型均速扣除可识别的工具等待，综合吞吐按整轮时间计算。'))
+        body = sections[1]
         def choice_row(title, key, options):
             line = heading(title)
             buttons = {}
@@ -605,29 +757,64 @@ class DisplayDialog(_ScrollableSettings):
                 btn.setAutoDefault(False)
                 btn.setCheckable(True)
                 btn.clicked.connect(lambda checked, v=value: self.choose_chart(key, v))
+                btn.setObjectName('segment')
                 line.addWidget(btn)
                 buttons[value] = btn
             return buttons
-        heading('速率曲线颜色', '折线、渐变和速率读数同步变化')
-        self.swatches, self.custom_color = self.color_row(body, 'trend_color', '速率曲线颜色')
-        heading('扳手动画颜色', '工具执行时显示')
-        self.wrench_swatches, self.wrench_custom = self.color_row(body, 'wrench_color', '扳手动画颜色')
+        heading('颜色')
+        self.color_menu = None
+        self.color_buttons = {}
+        for key, title in (('trend_color', '速率曲线颜色'), ('wrench_color', '扳手动画颜色'),
+                           ('ring_color', '思考点与圆环颜色'), ('render_color', '渲染动画颜色')):
+            button = QPushButton()
+            button.setAutoDefault(False)
+            button.setFixedWidth(164)
+            button.setAccessibleName(title)
+            button.setCursor(Qt.PointingHandCursor)
+            button.clicked.connect(lambda checked=False, k=key: self.show_colors(k))
+            self.color_buttons[key] = button
+            body.addLayout(setting_row(title, button))
+        body.addSpacing(4)
         self.wait_buttons = choice_row('首包等待样式','wait_style',
             [('dragon','龙娘思考'),('ring','呼吸圆环'),('timer','纯计时')])
         dragon_row = heading('龙娘动画')
-        self.dragon_motion = QPushButton()
-        self.dragon_motion.setCheckable(True)
-        self.dragon_motion.clicked.connect(lambda checked: self.choose_chart('dragon_motion',checked))
+        self.dragon_label = dragon_row.itemAt(0).widget()
+        self.dragon_motion = Switch(hud, '龙娘动画', lambda checked: self.choose_chart('dragon_motion', checked))
+        self.dragon_motion.setEnabled(not hud._demo_mode)
         self.dragon_ink = QPushButton()
+        self.dragon_ink.setAccessibleName('线稿颜色')
+        self.dragon_ink.setFixedSize(22, 22)
+        self.dragon_ink.setAutoDefault(False)
         self.dragon_ink.clicked.connect(self.pick_ink)
-        for button in (self.dragon_motion, self.dragon_ink):
-            button.setAutoDefault(False)
-            dragon_row.addWidget(button)
-        heading('思考点与圆环颜色', '等待首包时显示')
-        self.ring_swatches, self.ring_custom = self.color_row(body, 'ring_color', '思考点与圆环颜色')
+        self.ink_label = QLabel('线稿')
+        dragon_row.addWidget(self.dragon_motion)
+        dragon_row.addSpacing(10)
+        dragon_row.addWidget(self.ink_label)
+        dragon_row.addWidget(self.dragon_ink)
+        def skin_options(motion, title, digits, digit_title):
+            first = body.count()
+            toggle = Switch(hud, title, lambda on: self.choose_chart(motion, on))
+            body.addLayout(setting_row(title, toggle))
+            fallback = '经典绿点阵' if digits=='forest_digits' else '简洁'
+            buttons = choice_row('数字样式', digits, [(True,digit_title),(False,fallback)]) if digits else None
+            controls = []
+            for i in range(first, body.count()):
+                line = body.itemAt(i).layout()
+                controls.extend(line.itemAt(j).widget() for j in range(line.count()) if line.itemAt(j).widget())
+            return controls, toggle, buttons
+
+        self.ocean_controls, self.ocean_motion, self.sealife_buttons = skin_options(
+            'ocean_motion','海洋动效','sealife_digits','海洋生物')
+        self.cosmos_controls, self.cosmos_motion, self.constellation_buttons = skin_options(
+            'cosmos_motion','宇宙动效','constellation_digits','星座连线')
+        self.forest_controls, self.forest_motion, self.forest_buttons = skin_options(
+            'forest_motion','森林动效','forest_digits','森林插画')
+        self.steam_controls, self.steam_motion, _ = skin_options('steam_motion','机械动效',None,None)
+        self.roll_controls, self.drum_motion, _ = skin_options('drum_motion','滚轮滑动',None,None)
+        self.margin_controls, self.margin_motion, _ = skin_options('margin_motion','边缘动效',None,None)
+        body = sections[2]
         body.addSpacing(4)
-        heading('额度提示词', f'每档最多 {PHRASE_LIMIT} 字，留空恢复默认')
-        body.addWidget(QLabel('差值 = 剩余额度占比 − 剩余时间占比（百分点）'))
+        heading('额度提示词', f'每档最多 {PHRASE_LIMIT} 字，留空恢复默认\n差值 = 剩余额度占比 − 剩余时间占比（百分点）')
         bands = [('abundant', '差值 > 30', 40), ('surplus', '10 < 差值 ≤ 30', 20),
                  ('normal', '−10 ≤ 差值 ≤ 10', 0), ('critical', '−30 ≤ 差值 < −10', -20),
                  ('severe', '差值 < −30', -40)]
@@ -649,6 +836,8 @@ class DisplayDialog(_ScrollableSettings):
             self.fields[key] = field
             row.addWidget(field)
             body.addLayout(row)
+        for section in sections:
+            section.addStretch()
         footer = self.footer
         reset = QPushButton('恢复显示默认值')
         reset.setAutoDefault(False)
@@ -665,11 +854,8 @@ class DisplayDialog(_ScrollableSettings):
 
     def apply_theme(self):
         t = self.hud._active_theme()
-        accent = QColor(t['accent'])
-        tint = f'rgba({accent.red()},{accent.green()},{accent.blue()},0.13)'
-        ink = '#111317' if accent.lightnessF() > .5 else '#ffffff'
         self.setStyleSheet(self.scroll_style(t) + f"""
-            QDialog {{background:{t['surface']}}}
+            QDialog {{background:{t['surface']};{dialog_edge(t)}}}
             QLabel, QPushButton, QLineEdit, QSpinBox {{font:12px 'Microsoft YaHei UI';color:{t['muted']}}}
             QLabel#heading {{color:{t['fg']};font-size:13px;font-weight:600}}
             QPushButton, QLineEdit {{border:1px solid {t['dim']};border-radius:6px;
@@ -678,15 +864,23 @@ class DisplayDialog(_ScrollableSettings):
             QSpinBox {{background:{t['tile']};color:{t['fg']};border:1px solid {t['dim']};
                 border-radius:5px;padding:4px 6px;min-height:18px}}
             QSpinBox:focus, QLineEdit:focus, QPushButton:hover, QPushButton:focus {{border-color:{t['accent']}}}
-            QPushButton:checked {{color:{t['accent']};background:{tint};border-color:{t['accent']}}}
-            QPushButton:checked:focus {{border-color:{t['fg']}}}
-            QPushButton:disabled {{color:{t['faint']}}}
-            QPushButton#limit {{border:0;background:transparent;color:{t['accent']};padding:1px}}
-            QPushButton#limit:disabled {{color:{t['muted']}}}
-            QPushButton#done {{padding:5px 22px;background:{t['accent']};border-color:{t['accent']};color:{ink};font-weight:600}}
-        """)
+        """ + control_styles(t))
+        apply_skin_controls(self,t)
+        self.sync_colors(t)
+        for control in self.steam_controls+self.roll_controls:
+            control.setVisible(self.hud.skin=='industrial')
+        for control in self.forest_controls:
+            control.setVisible(self.hud.skin == 'forest')
+        for control in self.margin_controls:
+            control.setVisible(self.hud.skin not in ('cosmos','ocean','forest','industrial','transparent'))
+        for control in self.ocean_controls:
+            control.setVisible(self.hud.skin == 'ocean')
+        for control in self.cosmos_controls:
+            control.setVisible(self.hud.skin == 'cosmos')
         for dot, gap in self.dots:
-            dot.setStyleSheet(f"background:{quota_color(gap, t['dark'])};border-radius:5px")
+            color = (t['quota_bar'][quota_alert_level(gap)] if self.hud.skin == 'cosmos'
+                     else quota_color(gap, t['dark'], t.get('quota')))
+            dot.setStyleSheet(f"background:{color};border-radius:5px")
         for tone, dot, _ in self.compaction_ranges:
             dot.setStyleSheet(f"background:{t[tone]};border-radius:3px")
 
@@ -719,54 +913,58 @@ class DisplayDialog(_ScrollableSettings):
         self.hud.select_rate()
         self.apply()
 
-    def color_row(self, body, key, title):
-        def choose(color):
-            self.hud.display_options[key] = color or 'theme'
-            self.apply()
+    # 四项共用一个按需创建的菜单。未设值跟随数据绿，theme 跟随强调色。
+    def show_colors(self, key):
+        if self.color_menu is None:
+            self.color_menu = QMenu(self)
+            self.color_menu.triggered.connect(self.choose_color)
+        menu = self.color_menu
+        menu.clear()
+        self.color_key = key
+        t = self.hud._active_theme()
+        menu.setStyleSheet(f"QMenu {{background:{t['surface']};color:{t['fg']};border:1px solid {t['dim']};padding:4px}}"
+                           "QMenu::item {padding:5px 16px 5px 30px;border-radius:4px}"
+                           f"QMenu::item:selected {{background:{t['tile']};color:{t['accent']}}}")
+        current = self.hud.display_options.get(key, '')
+        for name, color in (('恢复默认颜色', ''), ('跟随主题', 'theme'), ('蓝色', '#399cff'),
+                            ('青色', '#08b8b0'), ('绿色', GREEN), ('橙色', '#f58b26'),
+                            ('粉色', '#ff4b8c'), ('紫色', '#9972ff')):
+            if color == '#399cff':
+                menu.addSeparator()
+            icon = swatch_icon(t['accent'], t['muted']) if color == 'theme' else swatch_icon(color or t['green'])
+            action = menu.addAction(icon, self.ui(name) + ('   ✓' if current == color else ''))
+            action.setData(color)
+        menu.addSeparator()
+        menu.addAction(self.ui('自定义颜色')+'…').setData('custom')
+        button = self.color_buttons[key]
+        menu.popup(button.mapToGlobal(QPoint(0, button.height()+2)))
 
-        def pick():
+    def choose_color(self, action):
+        key, color = self.color_key, action.data()
+        if color == 'custom':
             start = trend_color(self.hud.display_options, self.hud._active_theme(), key)
-            color = QColorDialog.getColor(QColor(start), self, self.ui(title))
-            if color.isValid():
-                choose(color.name())
+            value = QColorDialog.getColor(QColor(start), self, self.color_buttons[key].accessibleName())
+            if not value.isValid():
+                return
+            color = value.name()
+        if color:
+            self.hud.display_options[key] = color
+        else:
+            self.hud.display_options.pop(key, None)
+        self.apply()
 
-        palette = QHBoxLayout()
-        swatches = {}
-        for name, color in (('跟随主题', ''), ('蓝色', '#399cff'), ('青色', '#08b8b0'),
-                            ('绿色（默认）', GREEN), ('橙色', '#f58b26'), ('粉色', '#ff4b8c'), ('紫色', '#9972ff')):
-            chip = QPushButton()
-            chip.setAccessibleName(name)
-            chip.setToolTip(name)
-            chip.setAutoDefault(False)
-            chip.setCursor(Qt.PointingHandCursor)
-            chip.setCheckable(True)
-            chip.setFixedSize(78 if not color else 24, 24)
-            chip.clicked.connect(lambda checked=False, c=color: choose(c))
-            swatches[color] = chip
-            palette.addWidget(chip)
-        custom = QPushButton('自选…')
-        custom.setAutoDefault(False)
-        custom.clicked.connect(pick)
-        palette.addWidget(custom)
-        body.addLayout(palette)
-        return swatches, custom
-
-    def sync_colors(self, current, swatches, custom):
-        if current == 'theme':
-            current = ''
-        for color, chip in swatches.items():
-            chip.setChecked(color == current)
-            if color:
-                chip.setStyleSheet(f'QPushButton {{background:{color};padding:0;min-height:0;'
-                                   'border:none;border-radius:12px;color:#101724;font-weight:bold;}')
-                self.ui.set(chip, '✓' if current == color else '')
-            else:
-                self.ui.set(chip, '跟随主题')
-                chip.setStyleSheet('QPushButton {min-height:0;padding:1px;}')
-        self.ui.set(custom, current.upper() if current not in swatches else '自选…')
+    def sync_colors(self, t):
+        for key, button in self.color_buttons.items():
+            option = self.hud.display_options.get(key)
+            color = trend_color(self.hud.display_options, t, key)
+            caption = '跟随主题' if option == 'theme' else color.upper() if option else '主题默认'
+            self.ui.set(button, caption+'   ▾')
+            button.setIcon(swatch_icon(color, t['muted'] if option == 'theme' else None))
+            button.setToolTip(color.upper())
 
     def sync(self):
         options = self.hud.display_options
+        self.hover_toggle.setChecked(self.hud.hover_opens_panel)
         normal, tight = options.get('compaction_limits', COMPACTION_LIMITS)
         for box, value in zip(self.compaction_boxes, (normal, tight)):
             with QSignalBlocker(box):
@@ -776,17 +974,30 @@ class DisplayDialog(_ScrollableSettings):
         for (_, _, label), text in zip(self.compaction_ranges,
                 (f'正常 {first}', f'紧张 {middle}', f'建议新开 ≥{tight+1}')):
             self.ui.set(label, text)
-        self.sync_colors(options.get('trend_color', GREEN), self.swatches, self.custom_color)
-        self.sync_colors(options.get('wrench_color', GREEN), self.wrench_swatches, self.wrench_custom)
-        self.sync_colors(options.get('ring_color', GREEN), self.ring_swatches, self.ring_custom)
+        self.sync_colors(self.hud._active_theme())
         style = options.get('wait_style','dragon')
         for key, btn in self.wait_buttons.items():
             btn.setChecked(key == style)
-        self.dragon_motion.setEnabled(style=='dragon')
+        for control in (self.dragon_label, self.dragon_motion, self.ink_label, self.dragon_ink):
+            control.setVisible(style == 'dragon')
+        self.dragon_motion.setEnabled(style=='dragon' and not self.hud._demo_mode)
         self.dragon_motion.setChecked(options.get('dragon_motion',True))
-        self.ui.set(self.dragon_motion,'已开启' if self.dragon_motion.isChecked() else '已关闭')
-        self.dragon_ink.setEnabled(style=='dragon')
-        self.ui.set(self.dragon_ink,'线稿颜色 ' + options.get('dragon_ink','#28243d').upper())
+        self.steam_motion.setChecked(options.get('steam_motion',options.get('margin_motion',True)))
+        self.drum_motion.setChecked(options.get('drum_motion',True))
+        self.drum_motion.setEnabled(self.steam_motion.isChecked())
+        self.forest_motion.setChecked(options.get('forest_motion',options.get('margin_motion',True)))
+        for value,button in self.forest_buttons.items():
+            button.setChecked(options.get('forest_digits',True)==value)
+        self.margin_motion.setChecked(options.get('margin_motion', True))
+        self.cosmos_motion.setChecked(options.get('cosmos_motion', True))
+        for value, button in self.constellation_buttons.items():
+            button.setChecked(options.get('constellation_digits', True) == value)
+        self.ocean_motion.setChecked(options.get('ocean_motion', True))
+        for value, button in self.sealife_buttons.items():
+            button.setChecked(options.get('sealife_digits', True) == value)
+        color = options.get('dragon_ink', '#28243d')
+        self.dragon_ink.setToolTip(color.upper())
+        self.dragon_ink.setStyleSheet(f'background:{color}; border:1px solid #9298a1; padding:0; min-height:0;')
         for key, btn in self.rate_buttons.items():
             btn.setChecked(options.get('rate_mode','model') == key)
         for (group, key), button in self.buttons.items():
@@ -795,7 +1006,6 @@ class DisplayDialog(_ScrollableSettings):
             button.setEnabled(not last)
             button.setToolTip(self.ui('每种视图至少保留一项') if last else '')
             button.setChecked(visible)
-            # 选中状态由填充和描边表达，文字不再加勾号前缀。
             self.ui.set(button, DISPLAY_GROUPS[group][key])
         limit = options['limit']
         self.ui.set(self.limit, f'最多 {limit} 项 · 取消限制' if limit else '显示全部已选项')
@@ -891,26 +1101,31 @@ class DialogActions:
         if rect is None:
             return
         theme = self._active_theme()
+        if self.skin=='cosmos' and self._scene.enabled:
+            self._scene.walk_start = time.monotonic()
+            self.update()
         menu = QMenu(self)
         menu.setAttribute(Qt.WA_DeleteOnClose)
         menu.setStyleSheet(
             f"QMenu{{background:{theme['surface']};border:1px solid {theme['dim']};padding:5px;}}"
             f"QMenu::item{{color:{theme['accent']};font:12px 'Segoe UI';padding:7px 10px;}}"
             f"QMenu::item:selected{{background:{theme['tile']};}}")
+        title = self.ui('AntTrail · 蚁径')
+        message = self.ui('让智能体在工作中积累经验，让经验跨越对话、模型与智能体，成为项目持续演化的知识。')
+        mark = GITHUB_LIGHT if theme['dark'] else GITHUB_DARK
         intro = QLabel(
-            f"<b>AntTrail · 蚁径</b>　<span style='color:{theme['accent']}'>一蚁探路，群蚁成径。</span>"
-            "<p>第一次跑通测试，Agent 把步骤写成 Skill。<br>"
-            "换个对话或客户端，再说一句「跑测试」，<br>"
-            "下一位 Agent 就能按需自动加载这份经验。</p>"
-            f"<span style='color:{theme['muted']}'>点开引用可查看原文，流程变了就更新原 Skill。</span>")
-        intro.setText(self.ui(intro.text()))
+            f"<b style='color:{theme['accent']}'>{title}</b><p>{message}&nbsp;"
+            f"<a href='anttrail'><img src='data:image/png;base64,{mark}' width='16' height='16' "
+            "alt='GitHub' style='vertical-align:middle'></a></p>")
+        intro.setTextInteractionFlags(Qt.LinksAccessibleByMouse | Qt.LinksAccessibleByKeyboard)
+        intro.setOpenExternalLinks(False)
+        intro.setAccessibleName(f"{title} · GitHub")
         intro.setFixedWidth(300)
         intro.setWordWrap(True)
         intro.setStyleSheet(f"color:{theme['fg']};font:12px 'Microsoft YaHei UI';padding:8px 10px;")
         description = QWidgetAction(menu)
         description.setDefaultWidget(intro)
         menu.addAction(description)
-        link = menu.addAction(ANTTRAIL_URL + '  ↗')
         self._tooltip.hide()
         self._collapse_timer.stop()
         self._menu_open = True
@@ -920,12 +1135,23 @@ class DialogActions:
             if not self.closed:
                 self._hover_after_input()
 
-        def open_project():
+        def show_url(target):
+            if target:
+                QToolTip.showText(QCursor.pos(), ANTTRAIL_URL, intro)
+            else:
+                QToolTip.hideText()
+
+        def open_project(target):
+            if target != 'anttrail':
+                return
+            menu.close()
             if not QDesktopServices.openUrl(QUrl(ANTTRAIL_URL)):
                 self._show_toast('无法打开浏览器，请从使用说明访问 AntTrail')
 
         menu.aboutToHide.connect(done)
-        link.triggered.connect(open_project)
+        menu.aboutToHide.connect(QToolTip.hideText)
+        intro.linkHovered.connect(show_url)
+        intro.linkActivated.connect(open_project)
         anchor = self.mapToGlobal((rect.topRight() * self.render_scale).toPoint())
         size = menu.sizeHint()
         menu.popup(anchor - QPoint(size.width(), size.height()+4))
@@ -979,70 +1205,62 @@ class DialogActions:
             menu.addSeparator()
 
         menu.addAction('切换或跟随对话…').triggered.connect(self.choose)
-        act_retry = menu.addAction('重新读取当前对话数据')
-        act_retry.triggered.connect(self.retry_read)
-        menu.addAction('数字指纹与配置…').triggered.connect(lambda: self.show_model_watch(probe=True))
+        menu.addAction('模型指纹…').triggered.connect(lambda: self.show_model_watch(probe=True))
         menu.addSeparator()
-
-        # 按用途分组：对话与指纹、视图与外观、额度、位置、关于与退出。
-        pin_view = menu.addAction('固定完整面板')
-        pin_view.setCheckable(True)
-        pin_view.setChecked(self.view_mode == 'expanded')
-        pin_view.triggered.connect(self.toggle_pin_view)
-
-        view_sub = menu.addMenu('视图模式')
+        view_sub = menu.addMenu('视图')
         vg = QActionGroup(view_sub)
         for ident, label in VIEW_MODES.items():
             act = QAction(label, view_sub, checkable=True, checked=(self.view_mode == ident))
             act.triggered.connect(lambda checked=False, m=ident: self.set_view_mode(m))
             vg.addAction(act)
             view_sub.addAction(act)
-        skin_sub = menu.addMenu('外观主题')
-        sg = QActionGroup(skin_sub)
-        for ident, label in SKINS.items():
-            act = QAction(label, skin_sub, checkable=True, checked=(self.skin == ident))
-            act.triggered.connect(lambda checked=False, k=ident: self.set_skin(k))
-            sg.addAction(act)
-            skin_sub.addAction(act)
-        size_sub = menu.addMenu('窗口缩放')
-        zg = QActionGroup(size_sub)
+        view_sub.addSeparator()
+        zg = QActionGroup(view_sub)
         for val in (0.75, 1.0, 1.25, 1.5, 2.0):
-            label = f'{val:.0%}' + (' · 默认' if val == 1.0 else '')
-            act = QAction(label, size_sub, checkable=True, checked=(abs(self.scale - val) < 0.03))
+            label = f'缩放 {val:.0%}' + (' · 默认' if val == 1.0 else '')
+            act = QAction(label, view_sub, checkable=True, checked=(abs(self.scale - val) < 0.03))
             act.triggered.connect(lambda checked=False, s=val: self.set_scale(s))
             zg.addAction(act)
-            size_sub.addAction(act)
-        panel_sub = menu.addMenu('面板设置')
-        hover = panel_sub.addAction('悬停打开详情面板')
-        hover.setCheckable(True)
-        hover.setChecked(self.hover_opens_panel)
-        hover.toggled.connect(self.set_hover_opens_panel)
-        panel_sub.addSeparator()
-        panel_sub.addAction('自定义显示与额度提示词…').triggered.connect(self.show_display_options)
-
+            view_sub.addAction(act)
+        view_sub.addSeparator()
+        view_sub.addAction('恢复默认位置').triggered.connect(self.redock)
+        themes = menu.addMenu('外观主题')
+        for title, keys in SKIN_GROUPS:
+            if themes.actions():
+                themes.addSeparator()
+            heading = themes.addAction(self.ui(title))
+            heading.setEnabled(False)
+            for key in keys:
+                action = themes.addAction(self.ui(SKINS[key]))
+                action.setCheckable(True)
+                action.setChecked(key == self.skin)
+                action.triggered.connect(lambda checked=False, skin=key: self.set_skin(skin))
+        lock = menu.addAction('解锁位置' if self.pin else '锁定位置')
+        lock.triggered.connect(self.toggle_pin)
+        if theme['shell']=='industrial':
+            lock.setIcon(steam.lock_icon())
+        if theme['shell']=='forest':
+            lock.setIcon(forest.lock_icon())
+        if theme['shell']=='cosmos':
+            lock.setIcon(cosmos.lock_icon())
+            menu.setStyleSheet(menu.styleSheet() + 'QMenu::item:selected {background:#141d30; border-left:3px solid #66c4ff;}')
+        if theme['shell']=='ocean':
+            lock.setIcon(ocean.anchor_icon())
+            menu.setStyleSheet(menu.styleSheet() + 'QMenu::item:selected {background:#d4ebf5; border-left:3px solid #07699e;}')
         menu.addSeparator()
+        menu.addAction('重新读取对话').triggered.connect(self.retry_read)
+        menu.addAction('刷新额度').triggered.connect(lambda: self.request_quota_refresh())
+        menu.addSeparator()
+        menu.addAction('显示设置…').triggered.connect(self.show_display_options)
         menu.addAction('额度守护…').triggered.connect(self.show_quota_guard)
-        menu.addAction('刷新额度快照').triggered.connect(lambda: self.request_quota_refresh())
-
-        menu.addSeparator()
-        menu.addAction('解锁位置' if self.pin else '锁定位置').triggered.connect(self.toggle_pin)
-        menu.addAction('恢复默认位置').triggered.connect(self.redock)
-
-        menu.addSeparator()
-        language = menu.addMenu('Language / 语言')
-        choices = QActionGroup(language)
-        for code, name in LANGUAGES.items():
-            action = QAction(name, language, checkable=True, checked=self.language == code)
-            action.triggered.connect(lambda checked=False, choice=code: self.set_language(choice))
-            choices.addAction(action)
-            language.addAction(action)
-        menu.addAction(f'检查更新 · v{release.VERSION}').triggered.connect(self.show_updates)
-        menu.addAction('关于本插件').triggered.connect(self._open_homepage)
-
+        beta = menu.addAction('已加入内测' if self.beta_updates else '参加内测')
+        beta.setEnabled(not self.settings_dialog or not self.settings_dialog.working or self.settings_dialog.checking)
+        beta.triggered.connect(lambda: self._update_settings().confirm_beta())
+        menu.addAction(f'设置与更新 · v{release.VERSION}').triggered.connect(self.show_updates)
         menu.addSeparator()
         menu.addAction('退出 Astra').triggered.connect(lambda: self.close(manual=True))
         for group in (menu, *menu.findChildren(QMenu)):
-            if group is not language and self.ui.en:
+            if self.ui.en:
                 for action in group.actions():
                     action.setText(self.ui(action.text()))
         try:

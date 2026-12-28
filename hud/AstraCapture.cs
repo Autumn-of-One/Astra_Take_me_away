@@ -28,8 +28,13 @@ public static class MeterWindow {
     [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Point point);
     [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr h, uint flags);
 
-    // Cache executable path verification so manifest/disk checks happen only once per unique path.
-    static readonly Dictionary<string, bool> PathCache = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+    // A portable installation can still be unpacking when the window appears.
+    static readonly Dictionary<string, long> PathCache = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+    static readonly Dictionary<uint, string> Images = new Dictionary<uint, string>();
+    public static string Image(uint pid) {
+        string image;
+        return Images.TryGetValue(pid, out image) ? image : null;
+    }
     static readonly Regex ManifestIdentity = new Regex(
         @"<Identity\b[^>]*\bName\s*=\s*""OpenAI\.Codex""",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
@@ -50,60 +55,28 @@ public static class MeterWindow {
         return false;
     }
 
-    static bool HasCodexMarkers(string dir) {
-        if (string.IsNullOrEmpty(dir)) return false;
-        try {
-            if (HasCodexManifest(dir)) return true;
-            if (File.Exists(Path.Combine(dir, "resources", "codex.exe"))) return true;
-            if (File.Exists(Path.Combine(dir, "codex-portable-launcher.txt"))) return true;
-        } catch {
-            // Ignore transient filesystem errors.
-        }
-        return false;
-    }
-
     static bool IsCodexPath(string fullPath) {
-        bool cached;
-        if (PathCache.TryGetValue(fullPath, out cached)) return cached;
+        string name = Path.GetFileName(fullPath).ToLowerInvariant();
+        if (name != "codex.exe" && name != "chatgpt.exe") return false;
+        long now = System.Diagnostics.Stopwatch.GetTimestamp();
+        long expiry;
+        if (PathCache.TryGetValue(fullPath, out expiry) && now < Math.Abs(expiry)) return expiry > 0;
 
-        bool match = false;
-        string lower = fullPath.ToLowerInvariant();
-        string name = Path.GetFileName(lower);
-        if (name == "codex.exe" || name == "chatgpt.exe") {
-            if (lower.Contains(@"\openai.codex") ||
-                lower.Contains(@"\openai\codex\") ||
-                lower.Contains(@"\programs\codex\") ||
-                lower.Contains(@"\codex\app\")) {
-                match = true;
-            } else {
-                string dir = null;
-                string parent = null;
-                try {
-                    dir = Path.GetDirectoryName(fullPath);
-                    if (!string.IsNullOrEmpty(dir)) {
-                        var parentInfo = Directory.GetParent(dir);
-                        parent = parentInfo != null ? parentInfo.FullName : null;
-                    }
-                } catch {
-                    // Ignore invalid path shapes.
-                }
-                if (HasCodexMarkers(dir) || HasCodexMarkers(parent)) {
-                    match = true;
-                } else if (name == "chatgpt.exe") {
-                    try {
-                        if ((!string.IsNullOrEmpty(dir) && File.Exists(Path.Combine(dir, "Codex.exe"))) ||
-                            (!string.IsNullOrEmpty(parent) && File.Exists(Path.Combine(parent, "Codex.exe")))) {
-                            match = true;
-                        }
-                    } catch {
-                        // Ignore unreadable sibling files.
-                    }
-                }
-            }
-        }
+        string dir = Path.GetDirectoryName(fullPath);
+        if (String.IsNullOrEmpty(dir)) return false;
+        string parent = Path.GetDirectoryName(dir);
+        // A neighbouring Codex.exe or a generic Programs\Codex folder is not an identity.
+        bool match = fullPath.IndexOf(@"\OpenAI.Codex_", StringComparison.OrdinalIgnoreCase) >= 0
+            || fullPath.IndexOf(@"\OpenAI\Codex\", StringComparison.OrdinalIgnoreCase) >= 0
+            || File.Exists(Path.Combine(dir, "resources", "codex.exe"))
+            || File.Exists(Path.Combine(dir, "codex-portable-launcher.txt"))
+            || HasCodexManifest(dir)
+            || (!String.IsNullOrEmpty(parent) && Path.GetFileName(dir).Equals("app", StringComparison.OrdinalIgnoreCase)
+                && (HasCodexManifest(parent) || File.Exists(Path.Combine(parent, "codex-portable-launcher.txt"))));
 
-        if (PathCache.Count > 256) PathCache.Clear();
-        PathCache[fullPath] = match;
+        if (PathCache.Count >= 256) PathCache.Clear();
+        long second = System.Diagnostics.Stopwatch.Frequency;
+        PathCache[fullPath] = match ? now + 60 * second : -(now + 5 * second);
         return match;
     }
 
@@ -114,7 +87,10 @@ public static class MeterWindow {
             int length = 32768;
             var buffer = new StringBuilder(length);
             if (!QueryFullProcessImageName(process, 0, buffer, ref length)) return false;
-            return IsCodexPath(buffer.ToString());
+            string path = buffer.ToString();
+            if (!IsCodexPath(path)) return false;
+            Images[pid] = path;
+            return true;
         } finally {
             CloseHandle(process);
         }
@@ -128,6 +104,7 @@ public static class MeterWindow {
     public static IntPtr[] Windows() {
         var result = new List<IntPtr>();
         // Cache PID -> match only within this enumeration because PIDs can be reused.
+        Images.Clear();
         var matches = new Dictionary<uint, bool>();
         var cls = new StringBuilder(256);
         EnumWindows((h, p) => {
@@ -146,11 +123,7 @@ public static class MeterWindow {
     public static string Title(IntPtr h) { var b = new StringBuilder(512); GetWindowText(h, b, 512); return b.ToString(); }
 }
 
-// Optimized AstraCapture:
-// 1. Supports official MSIX/Store Codex AND portable/custom-location Codex installs on any drive.
-// 2. Caches executable-path verification in memory across ticks (no repeated disk I/O).
-// 3. Reuses RootWebArea Document element for both Composer and Text scans to reduce UIA overhead.
-// 4. Guards against transient Electron remount / COM errors during streaming.
+// The collector only exchanges frames and sampling modes with its parent.
 public static class AstraCapture {
     static readonly string[] PermissionNames = {
         "更改权限", "更改權限", "变更权限", "完全访问",
@@ -214,8 +187,45 @@ public static class AstraCapture {
         }
     }
 
+    // 只在浮窗等待用量时读取对话区直接子项。保留角色锚点和长度，不返回正文。
+    static readonly Condition Transcript = new AndCondition(
+        new PropertyCondition(UI.ControlTypeProperty, ControlType.Group),
+        new OrCondition(new[] { "对话", "對話", "Conversation", "Chat" }.Select(name =>
+            (Condition)new PropertyCondition(UI.NameProperty, name)).ToArray()));
+    static readonly Regex Speaker = new Regex(@"^(?:ChatGPT|Codex|Assistant)\s*(?:说|說|said|says)?\s*[:：]$",
+                                             RegexOptions.IgnoreCase);
+    static readonly CacheRequest ReplyCache = ReplyProperties();
+    static CacheRequest ReplyProperties() {
+        var cache = Properties(true);
+        cache.Add(UI.ClassNameProperty);
+        return cache;
+    }
+
+    static int[] ReplySize(UI root) {
+        var group = root.FindFirst(TreeScope.Descendants, Transcript);
+        if (group == null || !(group.Current.ClassName ?? "").Contains("thread-scroll-container")) return null;
+        int marker = 0, length = 0;
+        bool visible = false;
+        using (ReplyCache.Activate()) {
+            foreach (UI node in group.FindAll(TreeScope.Children, Text)) {
+                var el = node.Cached;
+                string text = el.Name ?? "";
+                if ((el.ClassName ?? "").StartsWith("sr-only")) {
+                    if (text == "最新一条回复" || text == "最新一條回覆" || text == "Latest reply") break;
+                    marker = Speaker.IsMatch(text) ? ((int[])node.GetCachedPropertyValue(UI.RuntimeIdProperty)).Last() : 0;
+                    length = 0;
+                    visible = false;
+                } else if (marker != 0 && text.Length > 0) {
+                    length += text.Length;
+                    visible = !el.IsOffscreen;
+                }
+            }
+        }
+        return visible && length > 0 ? new[] { marker, length } : null;
+    }
+
     static object Frame(IntPtr hwnd, IntPtr foreground, uint foregroundPid, uint owner,
-                        bool single, bool deep, bool composer) {
+                        bool single, bool deep, bool composer, bool progress) {
         var root = UI.FromHandle(hwnd);
         var rect = root.Current.BoundingRectangle;
         bool active = hwnd == foreground || (owner != 0 && owner == foregroundPid);
@@ -281,26 +291,22 @@ public static class AstraCapture {
             } catch (COMException) {
             }
         }
-
+        int[] reply = null;
+        if (active && progress) {
+            try { reply = ReplySize(scope); }
+            catch (ElementNotAvailableException) { }
+            catch (InvalidOperationException) { }
+            catch (COMException) { }
+        }
         string text = string.Join("\n", names);
         if (text.Length > 200000) text = text.Substring(text.Length - 200000);
         var area = Screen.FromHandle(hwnd).WorkingArea;
         return new {
-            hwnd = hwnd.ToInt64(),
-            pid = MeterWindow.ProcessId(hwnd),
-            title = MeterWindow.Title(hwnd),
-            document_title = title,
-            text,
-            headers,
-            header_keys = keys,
-            composer_controls = controls,
-            lightweight = !active,
-            is_codex = true,
-            work = new[] { area.Left, area.Top, area.Right, area.Bottom },
-            x = (int)rect.X,
-            y = (int)rect.Y,
-            width = (int)rect.Width,
-            height = (int)rect.Height
+            hwnd = hwnd.ToInt64(), pid = MeterWindow.ProcessId(hwnd), title = MeterWindow.Title(hwnd),
+            desktop_image = MeterWindow.Image(MeterWindow.ProcessId(hwnd)),
+            document_title = title, reply_size = reply, text, headers, header_keys = keys, composer_controls = controls,
+            lightweight = !active, is_codex = true, work = new[] { area.Left, area.Top, area.Right, area.Bottom },
+            x = (int)rect.X, y = (int)rect.Y, width = (int)rect.Width, height = (int)rect.Height
         };
     }
 
@@ -308,8 +314,8 @@ public static class AstraCapture {
         try { MeterWindow.SetThreadDpiAwarenessContext(new IntPtr(-4)); }
         catch (EntryPointNotFoundException) { }
         Console.OutputEncoding = new UTF8Encoding(false);
-        var json = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
-        bool deep = !adaptive, composer = true;
+        var json = new JavaScriptSerializer();
+        bool deep = !adaptive, composer = true, progress = false;
         int idle = 0;
         while (true) {
             var foreground = MeterWindow.GetForegroundWindow();
@@ -320,7 +326,7 @@ public static class AstraCapture {
             var failures = new List<string>();
             foreach (IntPtr hwnd in visible) {
                 try {
-                    frames.Add(Frame(hwnd, foreground, foregroundPid, owner, visible.Length == 1, deep, composer));
+                    frames.Add(Frame(hwnd, foreground, foregroundPid, owner, visible.Length == 1, deep, composer, progress));
                 } catch (UnauthorizedAccessException) {
                     failures.Add("access_denied");
                 } catch (Exception) {
@@ -341,10 +347,11 @@ public static class AstraCapture {
                 var mode = Console.ReadLine();
                 if (mode == null) return 0;
                 deep = mode.Contains("deep");
+                progress = mode.Contains("progress");
                 composer = mode.Contains("composer");
                 idle = visible.Length == 0 ? idle + 1 : 0;
             }
-            Thread.Sleep(idle >= 8 ? 1200 : interval);
+            Thread.Sleep(idle >= 8 ? 1500 : interval);
         }
     }
 

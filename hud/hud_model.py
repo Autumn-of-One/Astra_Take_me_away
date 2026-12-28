@@ -9,7 +9,8 @@ import math
 import re
 import time
 from dataclasses import dataclass
-from routing import needs_chat_selection
+from functools import lru_cache
+from routing import AMBIGUOUS_HOST, DURABLE, needs_chat_selection
 from transparent import mix
 from round_history import RoundCell, effort_name, request_layout, round_layout, speed_name
 
@@ -24,7 +25,7 @@ VIEW_MODES = {
 HUD_NAME = 'Astra-Take-me-away'
 DETAIL_WIDTH = 348
 SPEED_HEIGHT = 59
-TREND_HEIGHT = 108
+TREND_HEIGHT = 80
 QUOTA_ROW_HEIGHT = 47
 METRICS_HEIGHT = 46
 CONTEXT_HEIGHT = 65
@@ -74,7 +75,7 @@ def compaction_status(count, limits=COMPACTION_LIMITS):
     return 'danger', f'压缩{count}次：建议新开对话'
 
 
-def context_rows(snapshot, dark=True):
+def context_rows(snapshot, dark=True, theme=None):
     ctx, mix = snapshot.get('context_window'), snapshot.get('context_mix')
     if not ctx or not mix:
         return []
@@ -92,10 +93,14 @@ def context_rows(snapshot, dark=True):
         for key in sorted(shares, key=lambda k: -shares[k][1])[:extra]:
             counts[key] += 1
     colors = TOP_COLORS if dark else (GREEN_LIGHT, '#e88100', '#a13fcd')
+    track = '#484e59' if dark else '#d6dce6'
+    if theme:
+        colors = (theme.get('series1', theme['green']), theme['series2'], theme['series3'])
+        track = theme['track']
     small = SMALL_COLOR if dark else '#728197'
     rows = [(key, name, colors[i] if i < len(colors) else small, note, counts[key])
             for i, (key, name, note) in enumerate(ranked)]
-    rows.append(('free', '剩余空间', '#484e59' if dark else '#d6dce6',
+    rows.append(('free', '剩余空间', track,
                  '窗口上限减去当前已用量', ctx['free']))
     return rows
 
@@ -310,7 +315,7 @@ def display_options(raw=None):
     if (isinstance(limits, list) and len(limits) == 2 and all(_valid_compactions(n) for n in limits)
             and limits[0] < limits[1] <= MAX_COMPACTION_LIMIT and tuple(limits) != COMPACTION_LIMITS):
         options['compaction_limits'] = list(limits)
-    for key in ('trend_color','wrench_color','ring_color'):
+    for key in ('trend_color','wrench_color','ring_color','render_color'):
         color = raw.get(key)
         if isinstance(color, str) and (color == 'theme' or re.fullmatch('#[0-9a-fA-F]{6}', color)):
             options[key] = color.lower()
@@ -318,8 +323,14 @@ def display_options(raw=None):
         options['rate_mode'] = 'total'
     if raw.get('wait_style') in ('ring','timer'):
         options['wait_style'] = raw['wait_style']
-    if raw.get('dragon_motion') is False:
-        options['dragon_motion'] = False
+    for key in ('dragon_motion', 'ocean_motion', 'sealife_digits', 'cosmos_motion', 'constellation_digits', 'margin_motion', 'forest_digits', 'forest_motion',
+                'steam_motion', 'drum_motion'):
+        if raw.get(key) is False:
+            options[key] = False
+    # Legacy forest and industrial installs used the shared margin toggle. Preserve an explicit opt-in too.
+    for key in ('forest_motion', 'steam_motion'):
+        if raw.get(key) is True and raw.get('margin_motion') is False:
+            options[key] = True
     if isinstance(raw.get('dragon_ink'), str) and re.fullmatch('#[0-9a-fA-F]{6}', raw['dragon_ink']):
         options['dragon_ink'] = raw['dragon_ink'].lower()
     phrases = raw.get('phrases')
@@ -334,7 +345,7 @@ def trend_color(options, theme, key='trend_color'):
     color = options.get(key)
     if color == 'theme':
         return theme['accent']
-    return color or (GREEN if theme['dark'] else GREEN_LIGHT)
+    return color or theme.get('green', GREEN if theme['dark'] else GREEN_LIGHT)
 
 
 def quota_gap(remaining, time_left):
@@ -360,23 +371,38 @@ def quota_alert_level(gap):
     return 'normal'
 
 
-def quota_color(gap, dark=True):
+def quota_color(gap, dark=True, palette=None):
     """正常档用中性灰，快慢四档按额度与时间的百分点差渐变。"""
     level = quota_alert_level(gap)
     if level == 'unknown':
         return '#8993a3'
     if level == 'normal':
+        if palette and level in palette:
+            return mix(*palette[level], (gap+10)/20)
         return '#c9cdd3' if dark else '#4b525b'
-    if level == 'abundant':
-        colors = ('#009653', '#00b565') if dark else ('#00552f', '#00683a')
+    if palette and level in palette:
+        colors = palette[level]
+    elif level == 'abundant':
+        colors = ('#3fd68a', '#56e69c') if dark else ('#00552f', '#004726')
     elif level == 'surplus':
-        colors = ('#80f7a1', '#a9f5be') if dark else ('#238245', '#34844b')
+        colors = ('#93bd9f', '#9cc6a9') if dark else ('#287448', '#236c42')
     elif level == 'critical':
-        colors = ('#ff9098', '#ffafb1') if dark else ('#be4653', '#b94e56')
+        colors = ('#ffafa9', '#ff9c9e') if dark else ('#ae414e', '#a63b46')
     else:
-        colors = ('#ff2222', '#ff3939') if dark else ('#bd0000', '#cf0808')
+        colors = ('#ff7069', '#ff6459') if dark else ('#ba1018', '#a70912')
     fraction = (abs(gap) - 30) / 70 if abs(gap) > 30 else (abs(gap) - 10) / 20
     return mix(*colors, fraction)
+
+
+@lru_cache(maxsize=8)
+def trend_bounds(rates):
+    """仅用有效轮次定标，给极值留边，稳定时不过度放大小抖动。"""
+    if not rates:
+        return 0.0, 10.0
+    low, high = min(rates), max(rates)
+    span = max(10.0, high * .30, (high - low) * 1.25)
+    floor = max(0.0, (low + high - span) / 2)
+    return floor, floor + span
 
 
 def recent_turn_history(tail, limit=10, rate_mode='model'):
@@ -454,6 +480,8 @@ def classify_feedback(error, notice, loading, loading_since, route_status, tail,
     if notice:
         return dict(visible=True, level='warning', message=str(notice), action='retry', action_label='重读')
     if loading:
+        if route_status in (DURABLE, AMBIGUOUS_HOST):
+            return dict(visible=True, level='source', message=route_status, action='choose', action_label='选对话')
         if needs_chat_selection(route_status):
             return dict(
                 visible=True,
@@ -463,6 +491,9 @@ def classify_feedback(error, notice, loading, loading_since, route_status, tail,
                 action_label='选对话',
             )
         if loading_since is not None and now - loading_since >= 15:
+            if route_status == '等待当前对话的本地记录':
+                return dict(visible=True, level='source', message='未匹配到本地日志，请检查会话来源',
+                            action='choose', action_label='选对话')
             return dict(
                 visible=True,
                 level='timeout',
@@ -489,6 +520,8 @@ def classify_status(error, notice, loading, feedback, tail, rate, performance_ki
     if error or notice:
         return 'error', '读取异常', 'danger'
     if loading:
+        if feedback.get('level') == 'source':
+            return 'unavailable', '暂无用量' if feedback['message'] == DURABLE else '待选对话', 'muted'
         if feedback.get('level') == 'warning' and feedback.get('action') == 'choose':
             return 'loading', '待选对话', 'warn'
         if feedback.get('level') == 'timeout':
@@ -533,6 +566,7 @@ def build_hud_snapshot(
     tail=None,
     rate=None,
     performance=None,
+    rendering=False,
     total=None,
     windows=None,
     quota_caption='等待快照',
@@ -558,6 +592,7 @@ def build_hud_snapshot(
     first_wait = (active and status_code == 'waiting' and not working and timing.get('ttft_ms') is None
                   and timing.get('elapsed_ms') is not None and not perf.get('output_tokens')
                   and getattr(tail, 'session', thread) == thread)
+    output_state = ''
     if working:
         count = timing['tool_count']
         status_code, status_tone = 'tool', 'warn'
@@ -565,8 +600,9 @@ def build_hud_snapshot(
     elif first_wait:
         status_label = '等待首包'
     elif status_code == 'running' and rate_mode == 'model' and perf.get('sample_age_ms', 0) >= 5000:
-        status_label = '等待用量'
-    pulse = bool(loading or (active and not working and not first_wait))
+        output_state = 'render' if rendering else 'hold'
+        status_label = '渲染中' if rendering else '等待用量'
+    pulse = status_code != 'unavailable' and bool(loading or (active and not working and not first_wait))
     finished_at = None
     if perf_kind == 'completed_turn' and not active and not loading and getattr(tail,'session',None) == thread:
         finished_at = (getattr(tail,'turns',{}).get(perf.get('turn_id')) or {}).get('end')
@@ -686,7 +722,7 @@ def build_hud_snapshot(
                     else min(valid_quotas, key=lambda q: q['remaining_percent'], default=None))
 
     # Smart secondary chip for the ultra-compact Pill HUD
-    if feedback['visible'] and feedback['level'] in ('error', 'timeout'):
+    if feedback['visible'] and feedback['level'] in ('error', 'timeout', 'source'):
         pill_secondary = dict(
             text=status_label,
             tone='danger' if feedback['level'] == 'error' else 'warn',
@@ -741,6 +777,7 @@ def build_hud_snapshot(
             duration_text=duration_text,
             timing=timing,
             tool_active=bool(working),
+            output_state=output_state,
             first_wait=first_wait,
             dragon=expression,
             wait_text=(f"{timing['elapsed_ms']/1000:.1f}s" if timing['elapsed_ms'] < 60000
@@ -914,8 +951,9 @@ class DetailLayout:
 
 
 def detail_layout(quota_count, has_feedback, has_sparkline, *,
-                  amount_height=18, note_height=0, breakdown_height=0, context_open=False, has_context=False,
-                  metrics_height=METRICS_HEIGHT, context_rows=0, hidden=(), limit=0):
+                  amount_height=18, inline_cost=False, cost_inset=0, note_height=0, breakdown_height=0, context_open=False, has_context=False,
+                  metrics_height=METRICS_HEIGHT, context_rows=0, hidden=(), limit=0,
+                  quota_row_height=QUOTA_ROW_HEIGHT, speed_height=SPEED_HEIGHT):
     """One vertical flow for measurement, drawing, and click targets."""
     available = dict(timing=bool(metrics_height), trend=has_sparkline, context=has_context)
     selected = [k for k in DISPLAY_GROUPS['full'] if k not in hidden and available.get(k, True)]
@@ -933,23 +971,27 @@ def detail_layout(quota_count, has_feedback, has_sparkline, *,
 
     fingerprint = section('fingerprint', 45, 8)
     turn_heading = section('speed', 23, 18)
-    speed = section('speed', SPEED_HEIGHT)
+    speed = section('speed', speed_height)
     timing = section('timing', metrics_height, 0 if speed.height else 9)
     trend = section('trend', TREND_HEIGHT-9, 9)
     extra = CONTEXT_EXTRA + context_rows * CONTEXT_ROW if context_open else 0
     context = section('context', CONTEXT_HEIGHT + extra, 11)
     quota_title = section('quota', 22, 18 if context.height else 21)
-    quotas = section('quota', QUOTA_ROW_HEIGHT * quota_count if quota_count else 22)
-    cost_title = section('cost', 19, 0 if quotas.height else 10)
-    amounts = section('cost', amount_height)
+    quotas = section('quota', quota_row_height * quota_count if quota_count else 22)
+    # Transfer space from the footer to the top of the entire cost block, including hit targets.
+    inset = cost_inset if 'cost' in shown else 0
+    cost_title = section('cost', amount_height if inline_cost else 19, inset + (0 if quotas.height else 10))
+    amounts = cost_title if inline_cost else section('cost', amount_height)
     detail = section('cost', breakdown_height, 2)
     basis = section('cost', 14 if breakdown_height else 0)
     note = section('cost', note_height)
     if not shown and not has_feedback:
         y += 36  # 仅选择了尚无数据的模块时，保留提示和设置入口。
     feedback = Section(y + (6 if has_feedback else 0), 28 if has_feedback else 0)
+    # Wrapped notes and feedback still need their full clearance above the resize handle.
+    footer = 14 if note.height or detail.height or feedback.height else 14 - inset
     return DetailLayout(toolbar, fingerprint, turn_heading, speed, timing, trend, context, quota_title,
-                        quotas, cost_title, amounts, detail, basis, note, feedback, feedback.bottom+14)
+                        quotas, cost_title, amounts, detail, basis, note, feedback, feedback.bottom+footer)
 
 
 def hud_dimensions(display_state, quota_count, has_feedback, has_sparkline=False):

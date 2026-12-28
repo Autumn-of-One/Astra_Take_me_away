@@ -10,7 +10,7 @@ import sys
 import threading
 import time
 
-from local_io import StatusWriter
+from local_io import StatusWriter, observe_desktop
 from native_window import create_mutex, windows_dll
 from accounts import AccountBoundary, QuotaReadings, auth_signature, recent_limit_events
 from astra_watch import visible_watch, watch_turn
@@ -28,7 +28,7 @@ from placement import OverlayPlacement
 from pricing import PriceCatalog
 from rate_filter import StableRate
 from round_history import RoundBrowser
-from routing import IPCMonitor, UNIQUE_DOCUMENT, chat_document_title, current_title_matches, needs_chat_selection, resolve_thread
+from routing import AMBIGUOUS_HOST, DURABLE, IPCMonitor, UNIQUE_DOCUMENT, chat_document_title, current_title_matches, needs_chat_selection, resolve_thread
 from sizing import normalize_scale
 from skins import (
     SKINS,
@@ -86,6 +86,7 @@ class RuntimeEngine:
         prefs = read_preferences(self.preferences_path)
         self.display_options = display_options(prefs.get('display'))
         self.language = prefs.get('language', 'system')
+        self.beta_updates = prefs.get('beta_updates', False)
         self.skin = prefs['skin']
         self.minimal = prefs['minimal']
         self.compact = prefs['compact']
@@ -151,6 +152,8 @@ class RuntimeEngine:
         self.capture_wake = threading.Event()
         self.stalled_capture = None
         self.sessions = []
+        self.durable_sessions = {}
+        self._remote_title = ''
         self.mutex = None
         self.selector = None
         self.closed = False
@@ -175,7 +178,9 @@ class RuntimeEngine:
         self.reconnecting_thread = None
         self.composer_dots_started = None
         self.composer_dots = ''
-        self.app_active = False
+        self.app_active = self._watch_output = False
+        self._reply_sample = None
+        self._reply_until = 0.0
         self.route_source = '等待窗口'
         self.error = None
         self.visible = False
@@ -291,9 +296,13 @@ class RuntimeEngine:
     def _post_route_event(self, kind, value):
         self.q.put((kind, value))
 
+    def _needs_context_mix(self):
+        return True
+
     def bind(self, ident, manual=False):
         if manual:
             self.follow = False
+            self.route_status = ''
             self.reconnecting_thread = None
         # A manual choice must dismiss the selector even if this thread is already loaded.
         self._ui_close_selector()
@@ -313,6 +322,8 @@ class RuntimeEngine:
         if self.thread and self.thread not in self.tails:
             self.read_locks.pop(self.thread, None)
         generation = self.epoch
+        self._reply_sample = None
+        self._reply_until = 0.0
         self.load_target = ident
         self.thread = ident
         self._ui_set_title(HUD_NAME + ' · ' + ident[:8])
@@ -330,6 +341,7 @@ class RuntimeEngine:
         self.status = '读取当前对话数据中'
         self.cost = None
         cached = self.tails.get(ident)
+        track_context = self._needs_context_mix()
         price_state = self.price_catalog.state
         lock = self.read_locks.setdefault(ident, threading.Lock())
 
@@ -348,7 +360,7 @@ class RuntimeEngine:
                 with lock:
                     if cancelled():
                         return
-                    tail = cached or SessionTelemetry(files, ident)
+                    tail = cached or SessionTelemetry(files, ident, track_context=track_context)
                     tail.paths = list(dict.fromkeys([*tail.paths, *map(Path, files)]))
                     if cached is None:
                         # 仅尚未发布的首次读取可以中途丢弃，已缓存对象必须保持增量游标完整。
@@ -443,6 +455,8 @@ class RuntimeEngine:
                     mode = 'deep' if getattr(self, 'need_headers', False) else 'basic'
                     if getattr(self, 'view_mode', 'auto') == 'auto' and not self.composer_clicked:
                         mode += ' composer'
+                    if getattr(self, '_watch_output', False):
+                        mode += ' progress'
                     process.stdin.write(mode + '\n')
                     process.stdin.flush()
                     self.capture_heartbeat = time.monotonic()
@@ -533,6 +547,7 @@ class RuntimeEngine:
                     self.notice = '采集器未响应，暂时无法重连'
 
     def on_capture_lost(self, message):
+        observe_desktop(None)
         # A dead collector cannot prove that the last observed chat is still
         # foreground. Keep telemetry intact but hide it until a fresh frame arrives.
         self.drag_end()
@@ -540,7 +555,9 @@ class RuntimeEngine:
         self.confirmed_thread = None
         self.reconnecting_thread = None
         self.proposed = None
-        self.app_active = False
+        self.app_active = self._watch_output = False
+        self._reply_sample = None
+        self._reply_until = 0.0
         self.hover = False
         self.no_hosts_since = None
         if getattr(self, 'resident', False):
@@ -636,11 +653,15 @@ class RuntimeEngine:
                     allowed.add(int(self.native_handle))
                 if hasattr(self.desktop_colors, 'is_uncovered') and self.desktop_colors.is_uncovered(pts, allowed):
                     active = [candidate]
+        source = active[0] if len(active) == 1 else frames[0] if len(frames) == 1 else {}
+        observe_desktop(source.get('desktop_image'))
         # 采集帧可能早于切换窗口。隐藏后也检查，避免旧帧反复唤起置顶条。
         covered = self._small_overlay_covered(active[0] if len(active) == 1 else getattr(self, 'host', None))
         if covered or len(active) != 1 or active[0].get('lightweight'):
             self.drag_end()
-            self.app_active = False
+            self.app_active = self._watch_output = False
+            self._reply_sample = None
+            self._reply_until = 0.0
             self._confirm_background_target(frames, data)
             # Routing/loading within Codex never hides the overlay. Only leaving the app does.
             if covered or (not data.get('failures') and not data.get('error')):
@@ -686,6 +707,7 @@ class RuntimeEngine:
         self.attached = True
         self.refresh_composer_strip()
         self._route_frame(frame)
+        self._observe_reply(frame)
         if 'composer_slot' in frame and self.view_mode == 'auto':
             # 已展开的面板有自己的停靠位置；启动时暂缺输入栏，不能把整块面板隐藏。
             resident = getattr(self, 'resident', False)
@@ -710,6 +732,35 @@ class RuntimeEngine:
             self.position(frame)
             if not self.visible or host_changed:
                 self._ui_show()
+
+    def _observe_reply(self, frame):
+        # 身份与本轮用量都必须匹配。切换对话、工具和新样本会清除之前的增长信号。
+        perf = self.performance
+        self._watch_output = bool(
+            perf.get('kind') == 'recorded_lower_bound' and perf.get('sample_age_ms', 0) >= 3000
+            and self.thread and not self.loading and not self.error and self.tail and self.tail.active
+            and self.display_options.get('rate_mode') != 'total' and not perf.get('timing', {}).get('tool_count'))
+        if self._watch_output:
+            if self.follow:
+                self._watch_output = self.confirmed_thread == self.thread
+            else:
+                # 手动固定时前台可能是另一会话，只认唯一匹配的窗口标题。
+                title = chat_document_title(frame)
+                self._watch_output = bool(title and {s['id'] for s in current_title_matches(
+                    self.sessions, {title})} == {self.thread})
+        size = frame.get('reply_size') if self._watch_output else None
+        if not size:
+            self._reply_sample = None
+            self._reply_until = 0.0
+            return
+        now = time.monotonic()
+        key = (frame.get('hwnd'), self.thread, perf.get('turn_id'), perf.get('output_tokens'), size[0])
+        previous = self._reply_sample
+        if not previous or previous[0] != key or now - previous[2] > 2.5 or size[1] < previous[1]:
+            self._reply_until = 0.0
+        elif size[1] > previous[1]:
+            self._reply_until = now + 1.8
+        self._reply_sample = key, size[1], now
 
     def _confirm_background_target(self, frames, data):
         # A background window may corroborate an existing read, never select another chat.
@@ -740,6 +791,34 @@ class RuntimeEngine:
             self.route_source = '等待窗口'
             self.route_status = '正在识别当前对话'
 
+    def _unavailable_source(self, reason, frame):
+        # 未取得本地遥测时丢弃旧会话显示，递增 epoch 使迟到的读取结果失效。账户额度独立保留。
+        if self.load_target or self.thread or self.tail:
+            self.epoch += 1
+        self.thread = self.load_target = self.confirmed_thread = self.proposed = None
+        self.reconnecting_thread = self.last_composer_reading = None
+        self.tail = self.total = self.rate = self.exact = self.current_turn = self.last_exact = None
+        self.performance, self.recent = {}, {}
+        self.cost = self.cost_scope = self.model_watch = self.watch_key = None
+        self.error = self.notice = None
+        self.loading = True
+        self.ever_matched = False
+        self.status = self.route_status = reason
+        self._watch_output = False
+        self._reply_sample = None
+        self._reply_until = 0.0
+        self.route_source = 'durable' if reason == DURABLE else 'ambiguous-host'
+        self.need_headers = reason == AMBIGUOUS_HOST
+        # 仅有一个前台候选时采纳标题；只为选择器保留，既不落盘，也不参与本地绑定。
+        ids = self.ipc.get('durable_ids', ())
+        if frame and chat_document_title(frame):
+            self._remote_title = chat_document_title(frame)
+        if reason == DURABLE and len(ids) == 1 and frame and chat_document_title(frame):
+            ident = ids[0]
+            self.durable_sessions[ident] = ' '.join(frame['document_title'].split())[:160]
+            if len(self.durable_sessions) > 100:
+                self.durable_sessions.pop(next(iter(self.durable_sessions)))
+
     def _route_frame(self, frame):
         if not self.follow:
             # Manual binding has no route-resolution pass, but must recover transient reads.
@@ -760,7 +839,18 @@ class RuntimeEngine:
             'mapped_thread': self.views.get(view),
             'ipc_conflicts': [ident for key, ident in self.views.items() if key[0] == frame.get('hwnd') and key != view],
         }
+        # 断线后原窗口仍可能是 Durable，同名本地标题不能单独作为恢复依据。
+        if (self.route_status in (DURABLE, AMBIGUOUS_HOST)
+                and not (self.ipc.get('ids') or self.ipc.get('durable_ids'))
+                and chat_document_title(frame) in ('', self._remote_title)):
+            return
         ident, reason = resolve_thread(frame, self.sessions, self.ipc)
+        if reason in (DURABLE, AMBIGUOUS_HOST):
+            self._unavailable_source(reason, frame)
+            return
+        if self.route_status in (DURABLE, AMBIGUOUS_HOST):
+            self.loading_since = time.monotonic()
+            self.status = '正在识别当前对话'
         self.route_status = reason
         self.need_headers = reason != UNIQUE_DOCUMENT
         self.route_source = 'ipc+header' if self.ipc.get('ids') else 'visible-header'
@@ -823,22 +913,39 @@ class RuntimeEngine:
             return
         if self.tail and not self.tail.mix_pending and not self.count_busy:
             tail = self.tail
+            activate = (not tail.track_context and not self.loading
+                        and tail.window_usage is not None and self._needs_context_mix())
             generation = self.epoch
             lock = self.read_locks[tail.session]
             price_state, request = self.price_catalog.state, self.round_browser.request_turn
             self.count_busy = True
 
+            def cancelled():
+                return self.closed or generation != self.epoch
+
             def work():
                 try:
                     with lock:
-                        if self.closed or generation != self.epoch:
+                        if cancelled():
                             return
-                        before = tail.file_signatures.copy(), tail.read_warning
-                        tail.poll()
-                        if before == (tail.file_signatures, tail.read_warning) and not self.error:
-                            return
-                        self._cost_for(tail, price_state, request)
-                    self._post_route_event('polled', (generation, tail))
+                        # 收起期间只保留用量和游标。首次展示时从日志恢复分类，不在缓存中积压原文。
+                        if activate:
+                            fresh = SessionTelemetry(tail.paths, tail.session)
+                            if fresh.poll(defer_context=True, cancelled=cancelled) is None:
+                                return
+                            if fresh.mix_pending and not fresh.finish_context(cancelled):
+                                return
+                            self._cost_for(fresh, price_state, request)
+                        else:
+                            before = tail.file_signatures.copy(), tail.read_warning
+                            tail.poll()
+                            if before == (tail.file_signatures, tail.read_warning) and not self.error:
+                                return
+                            self._cost_for(tail, price_state, request)
+                    if activate:
+                        self._post_route_event('loaded', (generation, fresh.session, fresh))
+                    else:
+                        self._post_route_event('polled', (generation, tail))
                 except Exception as exc:
                     self._post_route_event('load_error', (generation, '日志读取失败 · ' + type(exc).__name__))
                 finally:
@@ -1011,6 +1118,8 @@ class RuntimeEngine:
         self.tails.clear()
         self.read_locks = {}
         self.sessions = []
+        self.durable_sessions = {}
+        self._remote_title = ''
         self.follow = True
         self._ui_close_selector()
         self.confirmed_thread = None
@@ -1048,6 +1157,9 @@ class RuntimeEngine:
     def accept_ipc(self, value):
         previous = self.ipc
         self.ipc = value
+        if self.follow and value.get('connected') and value.get('durable_ids') and not value.get('ids'):
+            self._unavailable_source(DURABLE, None)
+            return
         old_ids = set(previous['ids']) if previous['connected'] else set()
         ids = set(value['ids']) if value['connected'] else set()
         if self.reconnecting_thread and ids and self.reconnecting_thread not in ids:
@@ -1175,6 +1287,8 @@ class RuntimeEngine:
         reconnecting = self.thread is not None and self.thread == self.reconnecting_thread
         quota = snap.get('lowest_quota')
         pace = quota['pace_label'] if quota else ''
+        if self.loading and self.route_status in (DURABLE, AMBIGUOUS_HOST):
+            return ('暂无用量' if self.route_status == DURABLE else '待选对话'), pace, False
         if self.loading or reconnecting:
             last = self.last_composer_reading
             if last and last[0] == self.thread and (verified or reconnecting):
@@ -1217,6 +1331,7 @@ class RuntimeEngine:
             tail=self.tail,
             rate=self.rate,
             performance=self.performance,
+            rendering=getattr(self, '_reply_until', 0) > time.monotonic(),
             total=self.total,
             windows=self.windows,
             quota_caption=self.quota_caption,
@@ -1224,18 +1339,20 @@ class RuntimeEngine:
             rate_mode=self.display_options.get('rate_mode','model'),
             cost=self.cost if self.tail else None,
         )
-        snap['mix_pending'] = bool(self.tail and getattr(self.tail, 'mix_pending', False))
+        snap['mix_pending'] = (isinstance(self.tail, SessionTelemetry)
+                               and (self.tail.mix_pending or not self.tail.track_context))
         snap['mini_hidden'] = self.display_options['mini']
         snap['composer'] = self.composer_readout(snap)
         snap['watch'] = visible_watch(self)
         return snap
 
-    def build_status_payload(self, geometry_str=''):
+    def build_status_payload(self, geometry_str='', *, watch=None):
         # Questions and per-request data belong in the panel, not the periodic status files.
         cost_status = None
         if self.cost and self.tail and not self.loading:
             cost_status = {k: v for k, v in self.cost.items() if k not in ('turn_id', 'rounds')}
-        watch = visible_watch(self)
+        if watch is None:
+            watch = visible_watch(self)
         return {
             'astra_watch': {k: watch[k] for k in ('state', 'title', 'count', 'models', 'effort', 'settings')},
             'pid': os.getpid(),
@@ -1297,7 +1414,7 @@ class RuntimeEngine:
             'read_notice': self.notice,
             'routing_status': self.route_status,
             'route_source': self.route_source,
-            'ipc': self.ipc,
+            'ipc': {k: v for k, v in self.ipc.items() if k != 'durable_ids'},
             'session_count': len(self.sessions),
             'routing_history': self.history[-30:],
             'displayed_snapshot': self.tail.totals if self.tail and not self.loading else None,
@@ -1330,11 +1447,13 @@ class RuntimeEngine:
             self.request_quota_refresh(manual=False)
         self.sync_performance()
         self._ui_draw()
-        status = self.build_status_payload(geometry_str)
+        watch = visible_watch(self)
+        status = self.build_status_payload(geometry_str, watch=watch)
         try:
             self.status_writer.write(status)
         except OSError:
             pass
+        return watch
 
     def read_message(self):
         if self.error:
@@ -1346,10 +1465,12 @@ class RuntimeEngine:
         if getattr(self, 'notice', None):
             return self.notice
         if self.loading:
-            if needs_chat_selection(self.route_status):
+            if self.route_status in (DURABLE, AMBIGUOUS_HOST) or needs_chat_selection(self.route_status):
                 return self.route_status
             since = getattr(self, 'loading_since', None)
             if since is not None and time.monotonic() - since >= 15:
+                if self.route_status == '等待当前对话的本地记录':
+                    return '未匹配到本地日志，请检查会话来源'
                 return '读取超时 · 右键重读或手动选对话'
             return self.route_status or '正在读取对话日志'
         warning = getattr(self.tail, 'read_warning', None)
@@ -1389,9 +1510,12 @@ class RuntimeEngine:
                 panel_open=self.composer_clicked,
                 display=self.display_options,
                 language=self.language,
+                beta_updates=self.beta_updates,
             )
         except OSError:
             self.status = '外观已应用，偏好文件暂时不可写'
+            return False
+        return True
 
     def set_hover_opens_panel(self, enabled):
         self.hover_opens_panel = bool(enabled)
