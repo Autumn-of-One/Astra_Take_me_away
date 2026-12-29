@@ -5,7 +5,7 @@ import math
 import os
 import time
 
-from PySide6.QtCore import QPoint, QRectF, QSignalBlocker, Qt, QTimer, QUrl
+from PySide6.QtCore import QPoint, QPointF, QRectF, QSignalBlocker, Qt, QTimer, QUrl
 from PySide6.QtGui import (
     QAction,
     QActionGroup,
@@ -14,15 +14,18 @@ from PySide6.QtGui import (
     QCursor,
     QFont,
     QFontMetricsF,
+    QIcon,
     QPainter,
     QPainterPath,
     QPen,
+    QPixmap,
 )
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
     QColorDialog,
     QDialog,
+    QDoubleSpinBox,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -50,9 +53,12 @@ from hud_model import (COMPACTION_LIMITS, MAX_COMPACTION_LIMIT, DISPLAY_GROUPS, 
                        display_options, quota_alert_level, quota_color, short_duration, trend_color)
 from native_window import configure_hwnd
 from durable import read_snapshot
-from skins import SKINS, SKIN_GROUPS
+from skins import GLOBAL_THEMES, SKINS, SKIN_GROUPS
 import skin_ocean as ocean
 import skin_cosmos as cosmos
+from sky_atlas import BEIJING
+from global_view import PALETTES, theme_code
+from scene_restart import BACKUP
 import skin_forest as forest
 import skin_industrial as steam
 import release
@@ -410,6 +416,7 @@ class _ScrollableSettings(QDialog):
         self.scroll = QScrollArea()
         self.scroll.setFrameShape(QFrame.NoFrame)
         self.scroll.setWidgetResizable(True)
+        self.scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         content = QWidget()
         self.body = QVBoxLayout(content)
         self.body.setContentsMargins(margin, 16, margin, 0)
@@ -423,6 +430,8 @@ class _ScrollableSettings(QDialog):
         self.windowHandle().screenChanged.connect(self._screen_changed)
 
     def scroll_style(self, t):
+        margin = 2 if t['shell'] == 'forest' else 0
+        self.layout().setContentsMargins(margin, 0, margin, 0)
         return f"""
             QScrollArea,
     QToolTip, QScrollArea > QWidget, QScrollArea > QWidget > QWidget {{background:{t['surface']}}}
@@ -466,6 +475,9 @@ class _ScrollableSettings(QDialog):
         natural = content_h + self.layout().spacing() + self.footer.sizeHint().height()
         for i in range(self.layout().indexOf(self.scroll)):
             natural += self.layout().itemAt(i).sizeHint().height() + self.layout().spacing()
+        if self.hud.skin == 'forest':
+            # 像素主题的对话框边缘占用上下各两像素，不能算成正文溢出。
+            natural += 4
         self.resize(width, natural)
         self.showNormal()
         # Windows 初次显示前返回的标题栏高度可能为零，必须使用显示后的外框尺寸。
@@ -473,6 +485,144 @@ class _ScrollableSettings(QDialog):
         self.scroll.verticalScrollBar().setValue(0)
         self.raise_()
         self.activateWindow()
+
+
+class ScenePaletteDialog(_ScrollableSettings):
+    """Optional, user-initiated native appearance handoff for the current scene."""
+
+    def __init__(self, hud, restore=False):
+        super().__init__(hud, 468 if hud.ui.en else 418, 18, 12)
+        self.skin = None if restore else hud.global_theme
+        t = hud._active_theme()
+        self.setWindowTitle('恢复原配色' if restore else '全局主题配色')
+        self.setStyleSheet(self.scroll_style(t) + f"""
+            QDialog {{background:{t['surface']};{dialog_edge(t)}}}
+            QLabel {{font:12px 'Microsoft YaHei UI';color:{t['muted']}}}
+            QLabel#title {{font-size:16px;font-weight:600;color:{t['fg']}}}
+            QLabel#status {{color:{t['accent']}}}
+        """ + control_styles(t))
+        title = QLabel('恢复 Codex 原配色' if restore else
+                       '星空典藏 · 推荐深色' if self.skin=='cosmos' else '海洋世界 · 推荐浅色')
+        title.setObjectName('title')
+        self.body.addWidget(title)
+        problem = None if restore else hud.scene_restart.problem
+        if problem:
+            reason = QLabel(problem)
+            reason.setObjectName('status')
+            reason.setWordWrap(True)
+            reason.setTextFormat(Qt.PlainText)
+            self.body.addWidget(reason)
+        if not restore:
+            self.add_colors()
+        note = QLabel('将恢复备份中的明暗模式、配色和已记录的对比度，覆盖这些项目后来的修改。' if restore else
+                      '将备份原配色和对比度，应用推荐配色与明暗模式，关闭窗口透明效果。保留无障碍设置。')
+        note.setWordWrap(True)
+        self.body.addWidget(note)
+        warning = QLabel('请先保存工作。将向 Codex 发送 Ctrl+Q 退出，可能中断任务。')
+        warning.setObjectName('status')
+        warning.setWordWrap(True)
+        self.body.addWidget(warning)
+        self.status = QLabel()
+        self.status.setProperty('collapseEmpty', True)
+        self.status.hide()
+        self.status.setWordWrap(True)
+        self.status.setObjectName('status')
+        self.body.addWidget(self.status)
+        if not restore:
+            self.add_manual_options()
+        later = QPushButton('稍后')
+        later.clicked.connect(self.reject)
+        later.setDefault(True)
+        self.footer.addWidget(later)
+        self.footer.addStretch()
+        apply = QPushButton('恢复原配色并重启 Codex' if restore else
+                            '重新应用并重启 Codex' if problem else '应用配色并重启 Codex')
+        apply.setObjectName('done')
+        apply.setAutoDefault(False)
+        apply.clicked.connect(self.restart)
+        self.footer.addWidget(apply)
+
+    def restart(self):
+        error = self.hud.scene_restart.start(self.skin, int(self.winId()))
+        if error:
+            self.ui.set(self.status, error)
+            return
+        self.accept()
+        self.hud._theme_message('正在等待 Codex 退出。')
+
+    def add_colors(self):
+        self.background = QLabel()
+        self.background.setWordWrap(True)
+        self.body.addWidget(self.background)
+        self.update_background(self.hud._scene_color)
+
+        samples = QHBoxLayout()
+        for key, name in (('surface','背景'), ('ink','文字'), ('accent','强调色')):
+            color = PALETTES[self.skin][key]
+            column = QVBoxLayout()
+            column.setSpacing(5)
+            column.addWidget(QLabel(name))
+            button = QPushButton(color)
+            button.setAccessibleName(self.ui(name)+' '+color)
+            button.setIcon(swatch_icon(color))
+            button.setToolTip('复制色值')
+            button.clicked.connect(lambda checked=False, value=color: self.copy(value))
+            column.addWidget(button)
+            samples.addLayout(column, 1)
+        self.body.addLayout(samples)
+        self.body.addWidget(QLabel(self.ui('推荐主题对比度') + '   ' + str(PALETTES[self.skin]['contrast'])))
+        if self.hud.scene_restart.problem:
+            path = QLabel('悬停查看 Astra 使用的 config.toml 路径')
+            path.setToolTip(str(self.hud.meter.home/'config.toml'))
+            self.body.addWidget(path)
+
+    def add_manual_options(self):
+        self.mute = ThemeCheckBox('此场景不再提示')
+        self.mute.setChecked(self.skin in self.hud.display_options.get('hidden_scene_tips', []))
+        self.mute.toggled.connect(self.toggle_tip)
+        self.body.addWidget(self.mute)
+
+        manual = QHBoxLayout()
+        manual.addWidget(QLabel('手动设置'))
+        manual.addStretch()
+        copy = QPushButton('复制主题代码')
+        copy.clicked.connect(lambda: self.copy(theme_code(self.skin)))
+        manual.addWidget(copy)
+        settings = QPushButton('打开 Codex 设置…')
+        settings.clicked.connect(self.open_settings)
+        manual.addWidget(settings)
+        self.body.addLayout(manual)
+
+    def update_background(self, color):
+        if self.skin is None:
+            return
+        self.background.setText(self.ui('当前背景近似色')+'   '+(color.upper() if color else '—')+
+                                '   ·   '+self.ui(self.hud._scene_status()))
+
+    def copy(self, value):
+        QApplication.clipboard().setText(value)
+        if value.startswith('#'):
+            self.ui.set(self.status, self.ui('已复制色值')+'  '+value)
+        else:
+            self.ui.set(self.status, '已复制主题代码。若客户端不支持导入，可点上方色块逐项复制。')
+
+    def open_settings(self):
+        if QDesktopServices.openUrl(QUrl('codex://settings')):
+            self.accept()
+        else:
+            self.ui.set(self.status, '请手动打开 Codex 设置 → 外观。')
+
+    def toggle_tip(self, checked):
+        previous = self.hud.display_options.get('hidden_scene_tips', [])
+        hidden = [name for name in previous if name != self.skin]
+        if checked:
+            hidden.append(self.skin)
+        self.hud.display_options['hidden_scene_tips'] = hidden
+        if not self.hud.save_preferences():
+            self.hud.display_options['hidden_scene_tips'] = previous
+            with QSignalBlocker(self.mute):
+                self.mute.setChecked(self.skin in previous)
+            self.ui.set(self.status, '保存失败，设置未更改')
 
 
 class QuotaGuardDialog(_ScrollableSettings):
@@ -614,6 +764,16 @@ class QuotaGuardDialog(_ScrollableSettings):
         self.show_beside_hud(bottom=True)
 
 
+class _DisplayPages(QStackedWidget):
+    """窗口按最长页面预留空间，滚动条只看当前页面。"""
+
+    def minimumSizeHint(self):
+        size = super().minimumSizeHint()
+        if self.currentWidget():
+            size.setHeight(self.currentWidget().minimumSizeHint().height())
+        return size
+
+
 class DisplayDialog(_ScrollableSettings):
     """视图开关只控制呈现，采集、抽检和更新策略不受影响。"""
 
@@ -628,7 +788,7 @@ class DisplayDialog(_ScrollableSettings):
         tabs.setContentsMargins(16, 12, 16, 0)
         tabs.setSpacing(0)
         self.layout().insertLayout(0, tabs)
-        self.pages = QStackedWidget()
+        self.pages = _DisplayPages()
         self.body.addWidget(self.pages)
         self.tabs = QButtonGroup(self)
         sections = []
@@ -648,6 +808,7 @@ class DisplayDialog(_ScrollableSettings):
             self.pages.addWidget(page)
         self.tabs.button(0).setChecked(True)
         self.tabs.idClicked.connect(self.pages.setCurrentIndex)
+        self.pages.currentChanged.connect(self.pages.updateGeometry)
         self.pages.currentChanged.connect(lambda: self.scroll.verticalScrollBar().setValue(0))
         body = sections[0]
 
@@ -674,23 +835,23 @@ class DisplayDialog(_ScrollableSettings):
                 row.addWidget(button, 1)
             body.addLayout(row)
 
-        self.hover_toggle = Switch(hud, '悬停打开详情面板', hud.set_hover_opens_panel)
+        hover_title = '悬停展开面板和显示提示'
+        self.hover_toggle = Switch(hud, hover_title, hud.set_hover_opens_panel)
         self.hover_toggle.setEnabled(not hud._demo_mode)
-        body.addLayout(setting_row('悬停打开详情面板', self.hover_toggle))
+        body.addLayout(setting_row(hover_title, self.hover_toggle))
+        self.pin_toggle = Switch(hud, '锁定位置', hud.toggle_pin)
+        body.addLayout(setting_row('锁定位置', self.pin_toggle, '锁定后禁止拖动和缩放，切换视图时保留。'))
         self.limit = QPushButton()
         self.limit.setObjectName('limit')
         self.limit.setAutoDefault(False)
         self.limit.clicked.connect(self.unlimit)
-        heading('完整面板', '拖动上下边缘，按上面的顺序优先保留已选模块。').addWidget(self.limit)
+        heading('完整面板', '拖动上下边缘可收放模块。勾选项超过上限时自动取消限制。').addWidget(self.limit)
         keys = list(DISPLAY_GROUPS['full'])
         choices('full', keys[:3])
         choices('full', keys[3:])
         body.addSpacing(4)
-        heading('输入栏与胶囊', '输入栏统计条和独立悬浮胶囊共用。')
+        heading('输入栏统计条与独立悬浮胶囊', '输入栏统计条和独立悬浮胶囊共用。')
         choices('mini', DISPLAY_GROUPS['mini'])
-        body.addSpacing(4)
-        heading('精简速率卡')
-        choices('card', DISPLAY_GROUPS['card'])
         body.addSpacing(6)
         body = sections[2]
         heading('上下文压缩提醒', '按本机记录计数，仅提醒')
@@ -965,6 +1126,7 @@ class DisplayDialog(_ScrollableSettings):
     def sync(self):
         options = self.hud.display_options
         self.hover_toggle.setChecked(self.hud.hover_opens_panel)
+        self.pin_toggle.setChecked(self.hud.pin)
         normal, tight = options.get('compaction_limits', COMPACTION_LIMITS)
         for box, value in zip(self.compaction_boxes, (normal, tight)):
             with QSignalBlocker(box):
@@ -1018,6 +1180,9 @@ class DisplayDialog(_ScrollableSettings):
         hidden = self.hud.display_options[group]
         if checked:
             hidden.remove(key)
+            limit = self.hud.display_options['limit']
+            if group == 'full' and 0 < limit < len(DISPLAY_GROUPS['full']) - len(hidden):
+                self.hud.display_options['limit'] = 0
         else:
             hidden.append(key)
         self.apply()
@@ -1167,15 +1332,196 @@ class DialogActions:
         self.guard_dialog.present()
 
     def show_display_options(self):
+        self._tooltip.hide()
         if self.display_dialog is None:
             self.display_dialog = DisplayDialog(self)
         self.display_dialog.present()
 
-    def _show_context_menu(self, global_pos: QPoint):
-        self._tooltip.hide()
-        self._expand_timer.stop()
-        self._collapse_timer.stop()
-        self._menu_open = True
+    def _menu_icon(self, kind, theme):
+        # 菜单按需绘制，沿用浮窗的主题图形与配色。
+        image = QPixmap(60, 60)
+        image.setDevicePixelRatio(3)
+        image.fill(Qt.transparent)
+        accent = QColor(theme['fg'] if self.skin == 'transparent' else theme['accent'])
+        center = QPointF(10, 10)
+        with QPainter(image) as p:
+            p.setRenderHint(QPainter.Antialiasing, theme['shell'] != 'forest')
+            ink = QColor(theme['danger']) if kind == 'exit' else accent
+            p.setPen(QPen(ink, 2 if theme['icon_style'] == 'bold' else 1.65,
+                          Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            p.setBrush(Qt.NoBrush)
+            if kind == 'probe':
+                p.translate(center)
+                scale = {'industrial': .52, 'forest': .58, 'cosmos': .64, 'ocean': .62}.get(theme['shell'], .78)
+                p.scale(scale, scale)
+                probe = self._latest_probe()
+                state = probe.lamp if probe else 'idle'
+                self._paint_probe_lamp(p, QPointF(), state, theme, self._lamp_color(state, theme))
+            elif kind == 'guard':
+                self._draw_guard_icon(p, center, theme, theme['accent'])
+            elif kind in ('settings', 'theme'):
+                self._draw_icon(p, kind, QRectF(0, 0, 20, 20), accent, theme)
+            elif kind == 'view':
+                p.drawRoundedRect(QRectF(2, 3, 16, 14), 2, 2)
+                p.drawLine(2, 7, 18, 7)
+                p.drawLine(8, 7, 8, 17)
+            elif kind == 'chat':
+                bubble = QPainterPath(QPointF(4, 3))
+                for x, y in ((17, 3), (17, 14), (10, 14), (5, 18), (5, 14), (2, 14), (2, 3)):
+                    bubble.lineTo(x, y)
+                bubble.closeSubpath()
+                p.drawPath(bubble)
+                p.drawLine(6, 7, 13, 7)
+                p.drawLine(6, 10, 10, 10)
+            elif kind == 'refresh':
+                for _ in range(2):
+                    p.drawArc(QRectF(3, 3, 14, 14), 20*16, 130*16)
+                    p.drawLine(4, 3, 4, 7)
+                    p.drawLine(4, 7, 8, 7)
+                    p.translate(20, 20)
+                    p.rotate(180)
+            elif kind == 'updates':
+                p.drawLine(10, 2, 10, 13)
+                p.drawLine(6, 9, 10, 13)
+                p.drawLine(10, 13, 14, 9)
+                p.drawLine(3, 14, 3, 17)
+                p.drawLine(3, 17, 17, 17)
+                p.drawLine(17, 14, 17, 17)
+            elif kind == 'about':
+                p.drawEllipse(center, 8, 8)
+                p.drawLine(10, 9, 10, 14)
+                p.drawLine(9, 9, 10, 9)
+                p.drawPoint(10, 6)
+            elif kind == 'beta':
+                flask = QPainterPath(QPointF(8, 2))
+                for x, y in ((8, 8), (3, 16), (4, 18), (16, 18), (17, 16), (12, 8), (12, 2)):
+                    flask.lineTo(x, y)
+                p.drawPath(flask)
+                p.drawLine(6, 2, 14, 2)
+                p.drawLine(6, 12, 14, 12)
+            elif kind == 'exit':
+                p.drawArc(QRectF(3, 3, 14, 14), 130*16, 280*16)
+                p.drawLine(10, 2, 10, 10)
+        return QIcon(image)
+
+    def _confirm_exit(self):
+        theme = self._active_theme()
+        dialog = QDialog(self, Qt.Dialog | Qt.WindowStaysOnTopHint)
+        dialog.setWindowTitle(self.ui('退出 Astra'))
+        dialog.setStyleSheet(f'''
+            QDialog {{background:{theme['surface']};{dialog_edge(theme)}}}
+            QLabel {{font:13px 'Microsoft YaHei UI';color:{theme['fg']}}}
+            QLabel#title {{font-size:16px;font-weight:600}}
+            QPushButton#quit {{color:{theme['danger']};border-color:{theme['danger']}}}
+        ''' + control_styles(theme))
+        body = QVBoxLayout(dialog)
+        body.setContentsMargins(20, 18, 20, 16)
+        body.setSpacing(12)
+        header = QHBoxLayout()
+        icon = QLabel()
+        icon.setPixmap(self._menu_icon('exit', theme).pixmap(20, 20))
+        header.addWidget(icon)
+        title = QLabel(self.ui('确定退出 Astra？'))
+        title.setObjectName('title')
+        header.addWidget(title, 1)
+        body.addLayout(header)
+        message = QLabel(self.ui('退出将停止浮窗和后台监测。只想收起面板时，点击浮窗右上角的 × 即可。'))
+        message.setFixedWidth(300)
+        message.setWordWrap(True)
+        body.addWidget(message)
+        buttons = QHBoxLayout()
+        buttons.addStretch()
+        cancel = QPushButton(self.ui('取消'))
+        cancel.setDefault(True)
+        cancel.clicked.connect(dialog.reject)
+        buttons.addWidget(cancel)
+        quit_button = QPushButton(self.ui('退出 Astra'))
+        quit_button.setObjectName('quit')
+        quit_button.setAutoDefault(False)
+        quit_button.clicked.connect(dialog.accept)
+        buttons.addWidget(quit_button)
+        body.addLayout(buttons)
+        accepted = dialog.exec() == QDialog.Accepted
+        dialog.deleteLater()
+        if accepted and not self.closed:
+            self.close(manual=True)
+
+    def _set_scene_option(self, key, checked):
+        self.display_options[key] = checked
+        self.save_preferences()
+        if self.global_view:
+            self._sync_global_view()
+
+    def _sky_location(self):
+        theme = self._active_theme()
+        dialog = QDialog(self, Qt.Dialog | Qt.WindowStaysOnTopHint)
+        dialog.setWindowTitle(self.ui('星图观测地'))
+        dialog.setStyleSheet(f"""
+            QDialog {{background:{theme['surface']};{dialog_edge(theme)}}}
+            QLabel {{font:13px 'Microsoft YaHei UI'; color:{theme['fg']}}}
+            QDoubleSpinBox {{color:{theme['fg']}; background:{theme['tile']};
+                border:1px solid {theme['border']}; border-radius:5px; padding:5px;}}
+        """ + control_styles(theme))
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(18, 16, 18, 16)
+        layout.setSpacing(12)
+        layout.addWidget(QLabel(self.ui('仅在本机计算星图，不自动定位。')))
+        layout.addWidget(QLabel(self.ui('面向天顶，北上东左。南纬和西经请输入负数。')))
+        site = self.display_options.get('sky_location', BEIJING)
+        boxes = []
+        for label, value, bound in zip(('纬度', '经度'), site, (90, 180)):
+            box = QDoubleSpinBox()
+            box.setRange(-bound, bound)
+            box.setDecimals(4)
+            box.setSuffix('°')
+            box.setValue(value)
+            box.setMinimumWidth(151)
+            box.setAccessibleName(self.ui(label))
+            layout.addLayout(setting_row(self.ui(label), box))
+            boxes.append(box)
+
+        def reset():
+            for field, value in zip(boxes, BEIJING):
+                field.setValue(value)
+
+        buttons = QHBoxLayout()
+        beijing = QPushButton(self.ui('恢复北京'))
+        beijing.clicked.connect(reset)
+        buttons.addWidget(beijing)
+        buttons.addStretch()
+        cancel = QPushButton(self.ui('取消'))
+        cancel.clicked.connect(dialog.reject)
+        buttons.addWidget(cancel)
+        save = QPushButton(self.ui('保存设置'))
+        save.setObjectName('save')
+        save.setDefault(True)
+        save.clicked.connect(dialog.accept)
+        buttons.addWidget(save)
+        layout.addLayout(buttons)
+        if dialog.exec() == QDialog.Accepted and not self.closed:
+            self.display_options['sky_location'] = [box.value() for box in boxes]
+            self.save_preferences()
+            if self.global_view:
+                self._sync_global_view()
+        dialog.deleteLater()
+
+    def _show_scene_palette(self, *, restore=False):
+        if not self.global_view and not restore:
+            return
+        if self.scene_restart.checking:
+            self._theme_message('正在验证重启后的配色。')
+            return
+        self.scene_restart.deferred = False
+        self._offer_palette = False
+        self._theme_hint.hide()
+        self._scene_hints.add(self.global_theme)
+        self._theme_check_at = 0
+        if self.palette_dialog:
+            self.palette_dialog.deleteLater()
+        self.palette_dialog = ScenePaletteDialog(self, restore)
+        self.palette_dialog.show_beside_hud(bottom=False)
+
+    def _build_context_menu(self):
         theme = self._active_theme()
         border_c = QColor(theme['border'])
         b_rgba = f'rgba({border_c.red()},{border_c.green()},{border_c.blue()},0.18)'
@@ -1183,31 +1529,68 @@ class DialogActions:
         menu.setStyleSheet(
             f"QMenu{{background-color:{theme['surface']};color:{theme['fg']};border:1px solid {b_rgba};"
             f"border-radius:10px;padding:5px;font-family:'Microsoft YaHei UI';font-size:12px;}}"
-            f"QMenu::item{{padding:6px 18px 6px 12px;border-radius:6px;}}"
+            f"QMenu::item{{padding:6px 22px 6px 10px;border-radius:6px;}}"
             f"QMenu::item:selected{{background-color:{theme['tile']};color:{theme['accent']};}}"
             f"QMenu::item:disabled{{color:{theme['faint']};}}"
-            f"QMenu::separator{{height:1px;background:{theme['dim']};margin:4px 8px;}}"
+            f"QMenu::separator{{height:1px;background:{b_rgba};margin:4px 8px;}}"
         )
 
-        if self._demo_mode:
-            demo_sub = menu.addMenu('体验演示状态')
-            dg = QActionGroup(demo_sub)
-            for key, label in (
-                ('calibrated', '已校准'),
-                ('running', '生成中'),
-                ('low_quota', '低额度'),
-                ('error', '读取异常'),
-            ):
-                act = QAction(label, demo_sub, checkable=True, checked=(self._demo_state == key))
-                act.triggered.connect(lambda checked=False, st=key: self._apply_demo_state(st))
-                dg.addAction(act)
-                demo_sub.addAction(act)
-            menu.addSeparator()
+        if theme['shell']=='cosmos':
+            menu.setStyleSheet(menu.styleSheet() + 'QMenu::item:selected {background:#141d30; border-left:3px solid #66c4ff;}')
+        if theme['shell']=='ocean':
+            menu.setStyleSheet(menu.styleSheet() + 'QMenu::item:selected {background:#d4ebf5; border-left:3px solid #07699e;}')
 
-        menu.addAction('切换或跟随对话…').triggered.connect(self.choose)
-        menu.addAction('模型指纹…').triggered.connect(lambda: self.show_model_watch(probe=True))
+        def add(kind, label, callback):
+            action = menu.addAction(self._menu_icon(kind, theme), label)
+            action.triggered.connect(callback)
+            return action
+
+        add('probe', '模型指纹…', lambda: self.show_model_watch(probe=True))
+        add('guard', '额度守护…', self.show_quota_guard)
         menu.addSeparator()
-        view_sub = menu.addMenu('视图')
+        add('settings', '显示设置…', self.show_display_options)
+        appearance = menu.addMenu(self._menu_icon('theme', theme), '外观主题')
+        themes = appearance.addMenu(self._menu_icon('theme', theme), 'UI 界面主题')
+        for title, keys in SKIN_GROUPS:
+            if themes.actions():
+                themes.addSeparator()
+            heading = themes.addAction(self.ui(title))
+            heading.setEnabled(False)
+            for key in keys:
+                action = themes.addAction(self.ui(SKINS[key]))
+                action.setCheckable(True)
+                action.setChecked(key == self.skin)
+                action.triggered.connect(lambda checked=False, skin=key: self.set_skin(skin))
+        if os.name == 'nt' and not self._demo_mode:
+            scenes = appearance.addMenu(self._menu_icon('view', theme), 'Codex 全局主题')
+            group = QActionGroup(scenes)
+            for key in GLOBAL_THEMES:
+                option = scenes.addAction('关闭' if key == 'off' else SKINS[key])
+                option.setCheckable(True)
+                option.setChecked(self.global_theme == key)
+                group.addAction(option)
+                option.triggered.connect(lambda checked=False, scene=key: self.set_global_view(scene, interactive=True))
+            if self.global_view:
+                scenes.addSeparator()
+                scenes.addAction(self._scene_status()).setEnabled(False)
+                if self.global_theme == 'cosmos' and self.global_view.balance:
+                    scenes.addAction('已启用星空边缘校色').setEnabled(False)
+                scenes.addAction('全局主题配色…').triggered.connect(self._show_scene_palette)
+            if (self.meter.data / BACKUP).is_file():
+                scenes.addAction('恢复原配色…').triggered.connect(lambda: self._show_scene_palette(restore=True))
+            if self.global_view:
+                motion = scenes.addAction('全局动效')
+                motion.setCheckable(True)
+                motion.setChecked(self.display_options.get('global_motion', True))
+                motion.triggered.connect(lambda checked: self._set_scene_option('global_motion', checked))
+            if self.global_view and self.global_theme == 'cosmos':
+                for key, label, default in (('sky_lines','显示星座连线',True), ('sky_labels','显示星座名称',False)):
+                    toggle = scenes.addAction(label)
+                    toggle.setCheckable(True)
+                    toggle.setChecked(self.display_options.get(key, default))
+                    toggle.triggered.connect(lambda checked, name=key: self._set_scene_option(name, checked))
+                scenes.addAction('星图观测地…').triggered.connect(self._sky_location)
+        view_sub = menu.addMenu(self._menu_icon('view', theme), '视图')
         vg = QActionGroup(view_sub)
         for ident, label in VIEW_MODES.items():
             act = QAction(label, view_sub, checkable=True, checked=(self.view_mode == ident))
@@ -1224,45 +1607,44 @@ class DialogActions:
             view_sub.addAction(act)
         view_sub.addSeparator()
         view_sub.addAction('恢复默认位置').triggered.connect(self.redock)
-        themes = menu.addMenu('外观主题')
-        for title, keys in SKIN_GROUPS:
-            if themes.actions():
-                themes.addSeparator()
-            heading = themes.addAction(self.ui(title))
-            heading.setEnabled(False)
-            for key in keys:
-                action = themes.addAction(self.ui(SKINS[key]))
-                action.setCheckable(True)
-                action.setChecked(key == self.skin)
-                action.triggered.connect(lambda checked=False, skin=key: self.set_skin(skin))
-        lock = menu.addAction('解锁位置' if self.pin else '锁定位置')
-        lock.triggered.connect(self.toggle_pin)
-        if theme['shell']=='industrial':
-            lock.setIcon(steam.lock_icon())
-        if theme['shell']=='forest':
-            lock.setIcon(forest.lock_icon())
-        if theme['shell']=='cosmos':
-            lock.setIcon(cosmos.lock_icon())
-            menu.setStyleSheet(menu.styleSheet() + 'QMenu::item:selected {background:#141d30; border-left:3px solid #66c4ff;}')
-        if theme['shell']=='ocean':
-            lock.setIcon(ocean.anchor_icon())
-            menu.setStyleSheet(menu.styleSheet() + 'QMenu::item:selected {background:#d4ebf5; border-left:3px solid #07699e;}')
         menu.addSeparator()
-        menu.addAction('重新读取对话').triggered.connect(self.retry_read)
-        menu.addAction('刷新额度').triggered.connect(lambda: self.request_quota_refresh())
+        add('chat', '切换或跟随对话…', self.choose)
+        add('refresh', '刷新对话与额度', self.refresh_chat_and_quota)
         menu.addSeparator()
-        menu.addAction('显示设置…').triggered.connect(self.show_display_options)
-        menu.addAction('额度守护…').triggered.connect(self.show_quota_guard)
-        beta = menu.addAction('已加入内测' if self.beta_updates else '参加内测')
+        if self._demo_mode:
+            demo_sub = menu.addMenu(self._menu_icon('view', theme), '体验演示状态')
+            dg = QActionGroup(demo_sub)
+            for key, label in (
+                ('calibrated', '已校准'),
+                ('running', '生成中'),
+                ('low_quota', '低额度'),
+                ('error', '读取异常'),
+            ):
+                act = QAction(label, demo_sub, checkable=True, checked=(self._demo_state == key))
+                act.triggered.connect(lambda checked=False, st=key: self._apply_demo_state(st))
+                dg.addAction(act)
+                demo_sub.addAction(act)
+            menu.addSeparator()
+
+        add('updates', f'设置与更新 · v{release.VERSION}', self.show_updates)
+        add('about', '关于本插件', self._open_homepage)
+        beta = add('beta', '已加入内测' if self.beta_updates else '加入内测',
+                   lambda: self._update_settings().confirm_beta())
         beta.setEnabled(not self.settings_dialog or not self.settings_dialog.working or self.settings_dialog.checking)
-        beta.triggered.connect(lambda: self._update_settings().confirm_beta())
-        menu.addAction(f'设置与更新 · v{release.VERSION}').triggered.connect(self.show_updates)
         menu.addSeparator()
-        menu.addAction('退出 Astra').triggered.connect(lambda: self.close(manual=True))
+        add('exit', '退出 Astra', self._confirm_exit)
         for group in (menu, *menu.findChildren(QMenu)):
             if self.ui.en:
                 for action in group.actions():
-                    action.setText(self.ui(action.text()))
+                    action.setText(self.ui(action.text()).replace('&', '&&'))
+        return menu
+
+    def _show_context_menu(self, global_pos: QPoint):
+        self._tooltip.hide()
+        self._expand_timer.stop()
+        self._collapse_timer.stop()
+        self._menu_open = True
+        menu = self._build_context_menu()
         try:
             menu.exec(global_pos)
         finally:

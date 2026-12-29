@@ -4,7 +4,7 @@ import math
 from pathlib import Path
 
 from local_io import write_json_atomic
-from hud_model import display_options
+from hud_model import display_options, normalize_view_mode
 from sizing import normalize_scale
 from transparent import mix
 
@@ -17,11 +17,12 @@ SKIN_GROUPS = (
 
 
 DEFAULT_SKIN = 'ocean'
+DEFAULT_GLOBAL_THEME = 'ocean'
+GLOBAL_THEMES = ('off', 'ocean', 'cosmos')
 # Retired names can still appear in an imported theme selection.
 LEGACY_SKINS = {'system':'obsidian', 'sumi':'obsidian', 'celadon':'frosted'}
 DEFAULT_VIEW_MODE = 'expanded'
 
-VIEW_MODE_KEYS = ('auto', 'floating', 'compact', 'expanded')
 
 # Rich theme definitions consumed by both PySide6 Acrylic HUD and Tk fallback.
 HUD_THEMES = {
@@ -185,9 +186,9 @@ HUD_THEMES = {
         name='星空典藏', dark=True, acrylic=False, acrylic_abgr=0,
         shell='cosmos', tile_style='star_glass', digit_style='constellation', chart_style='comet',
         gauge_style='cosmos', chip_style='star_pill', icon_style='cosmos', numeric='sans',
-        bg='#020306', surface='#030610', surface_alpha=255, tile='#112654', tile_alpha=255,
+        bg='#000001', surface='#010108', surface_alpha=255, tile='#0b1326', tile_alpha=255,
         border='#85a7dc', border_alpha=60, fg='#d1e1f9', muted='#a2bce1', faint='#729ad4',
-        dim='#112654', accent='#85a7dc', live='#59af9c', ok='#59af9c', warn='#cca76d',
+        dim='#0b1326', accent='#85a7dc', live='#59af9c', ok='#59af9c', warn='#cca76d',
         danger='#d87a89', hover_bg='#729ad4', hover_alpha=28, tooltip_bg='#030610',
         green='#3cb393', quota_ring='#358f80', series1='#347f79', series2='#597ba5', series3='#846fa4', track='#151f32',
         moon_ground='#292932', moon_rim='#686572', pixel_digits=False,
@@ -265,6 +266,8 @@ def read_preferences(path):
             result['beta_updates'] = True
         if value.get('language') in ('en', 'zh'):
             result['language'] = value['language']
+        if value.get('global_theme') in GLOBAL_THEMES:
+            result['global_theme'] = value['global_theme']
         if isinstance(value.get('display'), dict):
             result['display'] = display_options(value['display'])
         # Pre-Ocean preferences have no marker. Read them as Ocean without touching the file
@@ -280,13 +283,8 @@ def read_preferences(path):
         for key in ('minimal', 'compact', 'hover_opens_panel'):
             if type(value.get(key)) is bool:
                 result[key] = value[key]
-        mode = value.get('view_mode')
-        if mode in VIEW_MODE_KEYS:
-            result['view_mode'] = mode
-        elif result['minimal']:
-            result['view_mode'] = 'auto'
-        elif result['compact']:
-            result['view_mode'] = 'compact'
+        mode = normalize_view_mode(value.get('view_mode'), result['minimal'], result['compact'])
+        result.update(view_mode=mode, minimal=mode in ('auto', 'floating'), compact=False)
         if result['view_mode'] in ('auto', 'floating'):
             # 旧版只存视图类型，未区分手动展开与收起。首次迁移默认展开。
             result['panel_open'] = value.get('panel_open') is not False
@@ -301,18 +299,17 @@ def read_preferences(path):
     return result
 
 
-def write_preferences(path, skin, minimal, compact, pin=False, position=None, scale=1.0, view_mode=None, position_size=None, hover_opens_panel=False, panel_open=False, display=None, language=None, beta_updates=None):
+def write_preferences(path, skin, minimal, compact, pin=False, position=None, scale=1.0, view_mode=None, position_size=None, hover_opens_panel=False, panel_open=False, display=None, language=None, beta_updates=None, global_theme=None):
     if skin not in SKINS:
         raise ValueError('Unknown skin')
-    if view_mode not in VIEW_MODE_KEYS:
-        view_mode = 'auto' if minimal else 'compact' if compact else DEFAULT_VIEW_MODE
+    view_mode = normalize_view_mode(view_mode, minimal, compact)
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = dict(
         skin=skin,
         ocean_default_applied=True,
-        minimal=bool(minimal),
-        compact=bool(compact),
+        minimal=view_mode in ('auto', 'floating'),
+        compact=False,
         pin=bool(pin),
         position_locked=bool(pin),
         position=position,
@@ -324,8 +321,10 @@ def write_preferences(path, skin, minimal, compact, pin=False, position=None, sc
         payload['panel_open'] = bool(panel_open)
     if position is not None and position_size:
         payload['position_size'] = list(position_size)
-    if (display is None or language is None or beta_updates is None) and path.exists():
+    if (display is None or language is None or beta_updates is None or global_theme is None) and path.exists():
         previous = read_preferences(path)
+        if global_theme is None:
+            global_theme = previous.get('global_theme')
         if beta_updates is None:
             beta_updates = previous.get('beta_updates')
         if display is None:
@@ -334,6 +333,8 @@ def write_preferences(path, skin, minimal, compact, pin=False, position=None, sc
             language = previous.get('language')
     if language in ('zh', 'en'):
         payload['language'] = language
+    if global_theme in GLOBAL_THEMES:
+        payload['global_theme'] = global_theme
     if display is not None:
         payload['display'] = display_options(display)
     if beta_updates is True:

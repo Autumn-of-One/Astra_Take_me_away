@@ -22,13 +22,15 @@ v1.1.0 的 [源码入口](../hud/widget.py) 按需加载 [Tk](../hud/tk_hud.py)�
 
 更新[离线基准](../hud/rate_card.py)时，分别核对[企业美元费率](https://help.openai.com/en/articles/20001415-chatgpt-rate-card-for-enterprise-usd-pricing)和[速度倍率](https://learn.chatgpt.com/docs/pricing.md)，同步日期与使用说明。检查初次离线、已有缓存与未知型号，缺价时应提示待定价。
 
+星图资源 `hud/sky_catalog.json.gz` 随源码提供，正常构建无需下载。仅在重建星表时，将 [HYG v4.1](https://raw.githubusercontent.com/astronexus/HYG-Database/main/hyg/CURRENT/hygdata_v41.csv) 和 [ConstellationLines](https://raw.githubusercontent.com/MarcvdSluys/ConstellationLines/master/ConstellationLines.dat) 分别保存为 `hygdata_v41.csv` 和 `lines.dat`，放入同一临时目录。从根目录执行 `conda run -n codex-usage-astra python -s tools/prepare_sky_catalog.py <临时目录>`。脚本校验输入摘要。更新数据版本时复核双星编号、88 个星座的连线和[署名](THIRD-PARTY.md)。
+
 ### 日常回归
 
 [统一入口](../tools/run_tests.py)默认发现 `hud/tests` 下全部单元测试，不安装软件。保留 `python -m unittest discover -s hud/tests -q` 作为等价的原生入口。指定 `--group` 可分组运行，重复指定时同一文件只跑一次。使用 `-v` 查看用例名和跳过原因。
 
 | 分组 | 覆盖范围 |
 | --- | --- |
-| `ui` | 真实 Qt 四视图、点击和绘制、定位、主题、缩放，另含 Tk 源码兼容 |
+| `ui` | 真实 Qt 三视图、点击和绘制、定位、主题、缩放，另含 Tk 源码兼容 |
 | `fingerprint` | 模型面板、轮次、Dubias 与 ModelBank、自动抽检和额度守护 |
 | `telemetry` | 账号、索引、日志、时序、费用、上下文、历史与 MCP |
 | `runtime` | 采集和读取恢复、进程、会话路由与窗口状态 |
@@ -71,12 +73,16 @@ Copy-Item -LiteralPath ./tools/hooks/pre-push -Destination $hook -ErrorAction St
 
 ### Beta 内测频道
 
+**自 v1.4.1-beta.2 起，内测只发布增量 EXE 和签名清单。** 完整包可在本地用来生成清单、对照文件和隔离测试，禁止作为内测附件上传。发布前按来源版本核对每一份增量包，有效增量为空时暂停发布。正式版仍提供完整安装包。
+
 用户明确加入后才查询仓库最近 30 个 Release，同时保留 Latest 检查。只接受公开的预发布版，目标分支字段为 `Beta`，标签格式为 `vX.Y.Z-beta.N`，N 从 1 递增。客户端核对清单签名、仓库、`channel=Beta`、标签版本和文件名，按版本高低选取。相同主次补丁号下正式版高于所有内测版。退出内测不自动降级。
 
 1. 将已验证的体验版代码同步到 `Beta`，核对本地和远程提交一致。推送分支不会触发更新。
-2. 在对应提交上用 `conda run -n codex-usage-astra python -s installer/build.py --beta-version 1.3.1-beta.1` 构建。这里的版本是示例。沿用本机发布密钥，输出在 `installer/dist/beta/<版本>/`，与稳定版目录隔离。后续版本可用 `--delta-from` 指定已有的内测版本。正式版版本文件保持不变。
-3. 获得发布授权后，在 GitHub 创建目标为 `Beta` 的预发布草稿，在同一步选择新标签，例如 `v1.3.1-beta.1`。上传 `astra-windows-x64.json`、清单对应的完整包和可选增量包。核对标签提交和附件，标为 Pre-release，保留原稳定版 Latest。只有标签、草稿或缺少完整包时不会通知。发布后核对 GitHub 返回的 `target_commitish` 仍为 `Beta`。
+2. 在对应提交上用 `conda run -n codex-usage-astra python -s installer/build.py --beta-version 1.4.1-beta.3 --delta-from 1.4.0 --delta-from 1.4.1-beta.1 --delta-from 1.4.1-beta.2` 构建。版本仅为示例。沿用本机发布密钥，输出在 `installer/dist/beta/<版本>/`。正式版版本文件保持不变。
+3. 获得发布授权后，在 GitHub 创建目标为 `Beta` 的预发布草稿，在同一步选择新标签。上传 `astra-windows-x64.json` 与 `release.deltas` 对应的各来源增量 EXE。只有签名清单明确标注 `delta_only=true`、`compat_from` 对应已验收的旧版本、标准文件名的 EXE 确认为增量且拒绝新装时，才同时上传这份兼容增量。不得上传完整包或遍历构建目录。说明所需旧版本和旧版界面标签限制。核对标签提交和附件，标为 Pre-release，保留原稳定版 Latest。发布后核对 `target_commitish` 仍为 `Beta`，并逐包下载核验。
 4. 隔离验收使用下方双包流程，分别以 `--test-version 1.3.1` 和 `--test-version 1.3.2-beta.1` 构建，再传入相同的 `--old` 和 `--new`。驱动在测试资料目录内点击加入，检查签名和下载，重启后核对内测偏好。测试包不可上传。
+
+v1.4.0、beta.1 和 beta.2 的发现逻辑要求标准 EXE 文件名。beta.3 起，构建器会生成一份采用该名称的兼容增量，只携带各来源变化文件的并集。新版客户端按版本从高到低核对已上传的专用增量、签名、来源和目标。仅有清单和专用增量也可发现，不匹配则跳过，不向纯增量渠道请求完整包。回环测试应同时覆盖旧版兼容升级和新版不提供标准文件名的升级，不能代替公开验证。
 
 ## 构建
 
@@ -89,13 +95,15 @@ conda run --no-capture-output -n codex-usage-astra python -s tools/run_tests.py
 conda run --no-capture-output -n codex-usage-astra python installer/build.py
 ```
 
-产物位于 `installer/dist/stable/<版本>/`。安装器使用 LZMA 固实压缩。只发布同次构建的签名 JSON、完整 EXE 及其 `release.delta` 指定的增量 EXE（如有），勿上传 work、测试版、密钥或资料目录。JSON 内的 Ed25519 签名覆盖版本、仓库、文件名、大小和 SHA-256。当前 EXE 未做 Windows Authenticode 签名。若以后引入代码签名，需在计算最终 EXE 摘要和签署清单前完成。公开分发前复核第三方组件授权、源码提供及告知要求，见[组件说明](THIRD-PARTY.md)。
+产物位于 `installer/dist/stable/<版本>/`。安装器使用 LZMA 固实压缩。只发布同次构建的签名 JSON、完整 EXE 及 `release.deltas` 列出的全部增量 EXE（如有），勿上传 work、测试版、密钥或资料目录。JSON 内的 Ed25519 签名覆盖版本、仓库、文件名、大小和 SHA-256。当前 EXE 未做 Windows Authenticode 签名。若以后引入代码签名，需在计算最终 EXE 摘要和签署清单前完成。公开分发前复核第三方组件授权、源码提供及告知要求，见[组件说明](THIRD-PARTY.md)。
 
 ### 增量包
 
-保留上次构建的 `work/files.tsv` 和更新清单。构建时在同一频道选择版本号低于目标的最近本地清单，发布前用 `--delta-from 1.2.9` 明确指定实际基线。无基线时只生成完整包。增量包仅携带新增和变更的文件，清单签名同时覆盖来源版本及两份附件。测试包和正式包使用各自的密钥、目录和应用 ID。
+保留历史构建的 `work/files.tsv` 和更新清单。默认从稳定、内测两频道各取一个低于目标的最新本地版本。发布前可重复指定 `--delta-from` 选择已发布的基线。正式版只收录比完整包小的增量，无基线时只生成完整包。内测无基线时终止构建。首个有效来源同时写入旧客户端读取的 `release.delta`。测试包只在测试目录选基线，使用独立密钥和应用 ID。
 
-旧版更新器继续读原完整包字段。v1.3.0 起按来源版本选择较小的增量包，拒绝未通过签名与摘要验证的下载。安装助手从原目录复制已验证的未变文件，在停止旧进程前验证完整暂存目录。增量不适用时返回 31，客户端只回退完整包一次。切换或注册失败仍走安装事务恢复。
+旧版更新器继续读原主文件字段。安装助手从原目录复制已验证的未变文件，在停止旧进程前验证完整暂存目录。增量不适用时返回 31，有完整包时客户端只回退一次。切换或注册失败仍走安装事务恢复。
+
+升级定位失败时检查 `%LOCALAPPDATA%\Astra_Take_me_away\last-install.ini` 和当前桌面进程可见的安装登记。可在独立测试目录使用 `--group installer --missing-registration` 模拟丢失位置和版本，验证清单缺失时拒绝修复、恢复清单后原位升级。不要在正式安装上模拟删除登记。
 
 ## 本地回归
 
@@ -120,7 +128,7 @@ conda run --no-capture-output -n codex-usage-astra python -s tools/run_tests.py 
 
 2026-12-26 在 Windows x64 用 v1.2.8 标签源码和 v1.2.9 开发版测试包完成升级和故障恢复，另用 v1.2.9 同源码模拟 1.2.10。覆盖错误签名、下载失败、错误摘要、组件、原位重启、锁定与回滚、卸载保留设置。结果仅适用于本机回环源。
 
-## 获准后发布
+## 获准后发布正式版
 
 在准备好公开源代码、核实提交历史和发布权限后，从对应版本提交创建 Release 草稿。例如 v1.0.0 使用标签 `v1.0.0`，上传 `Astra_Take_me_away-1.0.0-windows-x64.exe` 和 `astra-windows-x64.json`。逐项校验清单与其列出的完整包、增量包，发布为正式版本并设为 Latest。标签应指向 PR Squash 落地后的主线提交。后续版本沿用相同 JSON 名称，EXE 名称和标签换成新版本号。已发布的标签和附件保持不变。发布后在旧版上实测公开链接、版本提示、更新重启与资料保留。v1.2.1 起测试所有浮窗视图的蓝色下载箭头，核对定时检查、失败重试与 × 收起。
 

@@ -18,12 +18,12 @@ from round_history import RoundCell, effort_name, request_layout, round_layout, 
 VIEW_MODES = {
     'auto': '输入栏统计条',
     'floating': '独立悬浮胶囊',
-    'compact': '常驻精简速率卡',
     'expanded': '常驻完整面板',
 }
 
 HUD_NAME = 'Astra-Take-me-away'
 DETAIL_WIDTH = 348
+COST_DETAIL_HEADER = 22
 SPEED_HEIGHT = 59
 TREND_HEIGHT = 80
 QUOTA_ROW_HEIGHT = 47
@@ -298,6 +298,7 @@ DISPLAY_GROUPS = {
     'mini': dict(fingerprint='模型判定', speed='实时速度', pace='额度提示'),
     'card': dict(speed='实时速度', status='本轮状态', rounds='完成轮数', quota='账户额度'),
 }
+DEFAULT_FULL_MODULES = ('fingerprint', 'speed')
 PHRASE_LIMIT = 12
 
 
@@ -307,6 +308,9 @@ def display_options(raw=None):
     for group, modules in DISPLAY_GROUPS.items():
         hidden = raw.get(group)
         keys = [k for k in modules if k in hidden] if isinstance(hidden, list) else []
+        # full=[] 表示用户已选择全部模块，只有缺失或无效配置才使用初始值。
+        if group == 'full' and (not isinstance(hidden, list) or len(keys) == len(modules)):
+            keys = [k for k in modules if k not in DEFAULT_FULL_MODULES]
         options[group] = keys if len(keys) < len(modules) else []
     limit = raw.get('limit')
     options['limit'] = limit if type(limit) is int and 0 < limit < len(DISPLAY_GROUPS['full']) else 0
@@ -321,9 +325,19 @@ def display_options(raw=None):
             options[key] = color.lower()
     if raw.get('rate_mode') == 'total':
         options['rate_mode'] = 'total'
+    if raw.get('sky_labels') is True:
+        options['sky_labels'] = True
+    hidden_tips = raw.get('hidden_scene_tips')
+    if isinstance(hidden_tips, list) and hidden_tips:
+        options['hidden_scene_tips'] = [k for k in ('cosmos','ocean') if k in hidden_tips]
+    site = raw.get('sky_location')
+    if (isinstance(site, list) and len(site) == 2
+            and all(type(v) in (float, int) and -bound <= v <= bound
+                    for v, bound in zip(site, (90, 180)))):
+        options['sky_location'] = list(site)
     if raw.get('wait_style') in ('ring','timer'):
         options['wait_style'] = raw['wait_style']
-    for key in ('dragon_motion', 'ocean_motion', 'sealife_digits', 'cosmos_motion', 'constellation_digits', 'margin_motion', 'forest_digits', 'forest_motion',
+    for key in ('global_motion', 'sky_lines', 'dragon_motion', 'ocean_motion', 'sealife_digits', 'cosmos_motion', 'constellation_digits', 'margin_motion', 'forest_digits', 'forest_motion',
                 'steam_motion', 'drum_motion'):
         if raw.get(key) is False:
             options[key] = False
@@ -935,7 +949,13 @@ class DetailLayout:
     basis: Section
     note: Section
     feedback: Section
+    ant_footer: Section
     height: int
+
+    @property
+    def scenery_top(self):
+        """底部场景与费用行或独立的蚁径入口对齐。"""
+        return self.cost_title.top if self.cost_title.height else self.ant_footer.top
 
     @property
     def header_bottom(self):
@@ -953,7 +973,7 @@ class DetailLayout:
 def detail_layout(quota_count, has_feedback, has_sparkline, *,
                   amount_height=18, inline_cost=False, cost_inset=0, note_height=0, breakdown_height=0, context_open=False, has_context=False,
                   metrics_height=METRICS_HEIGHT, context_rows=0, hidden=(), limit=0,
-                  quota_row_height=QUOTA_ROW_HEIGHT, speed_height=SPEED_HEIGHT):
+                  quota_row_height=QUOTA_ROW_HEIGHT, speed_height=SPEED_HEIGHT, ant_height=0, scenery_height=0):
     """One vertical flow for measurement, drawing, and click targets."""
     available = dict(timing=bool(metrics_height), trend=has_sparkline, context=has_context)
     selected = [k for k in DISPLAY_GROUPS['full'] if k not in hidden and available.get(k, True)]
@@ -980,9 +1000,10 @@ def detail_layout(quota_count, has_feedback, has_sparkline, *,
     quotas = section('quota', quota_row_height * quota_count if quota_count else 22)
     # Transfer space from the footer to the top of the entire cost block, including hit targets.
     inset = cost_inset if 'cost' in shown else 0
-    cost_title = section('cost', amount_height if inline_cost else 19, inset + (0 if quotas.height else 10))
+    footer_gap = cost_inset + (0 if quotas.height else 10)
+    cost_title = section('cost', amount_height if inline_cost else 19, footer_gap)
     amounts = cost_title if inline_cost else section('cost', amount_height)
-    detail = section('cost', breakdown_height, 2)
+    detail = section('cost', breakdown_height, 2 + (COST_DETAIL_HEADER if breakdown_height else 0))
     basis = section('cost', 14 if breakdown_height else 0)
     note = section('cost', note_height)
     if not shown and not has_feedback:
@@ -990,16 +1011,22 @@ def detail_layout(quota_count, has_feedback, has_sparkline, *,
     feedback = Section(y + (6 if has_feedback else 0), 28 if has_feedback else 0)
     # Wrapped notes and feedback still need their full clearance above the resize handle.
     footer = 14 if note.height or detail.height or feedback.height else 14 - inset
+    # 费用栏可见时与它共用一行，收起时单独留出蚁径入口和底部拖动区。
+    ant_gap = footer_gap if cost_inset else 2
+    ant_footer = Section(feedback.bottom + ant_gap, 0 if cost_title.height else ant_height)
+    # 底部拖动区高 10，另留 2 像素吸收非整数缩放的取整误差。
+    height = ant_footer.bottom + 12 if ant_footer.height else feedback.bottom + footer
+    if ant_footer.height and 'cost' in hidden and scenery_height:
+        # 取消勾选只隐去费用文字。主动拖动收起时则保留紧凑档，仍能拖回费用行。
+        height = max(height, ant_footer.top - cost_inset + scenery_height)
     return DetailLayout(toolbar, fingerprint, turn_heading, speed, timing, trend, context, quota_title,
-                        quotas, cost_title, amounts, detail, basis, note, feedback, feedback.bottom+footer)
+                        quotas, cost_title, amounts, detail, basis, note, feedback, ant_footer, height)
 
 
 def hud_dimensions(display_state, quota_count, has_feedback, has_sparkline=False):
     """Logical (unscaled) width and height for each HUD presentation state."""
     if display_state == 'pill':
         return (264, 42)
-    if display_state == 'compact':
-        return (298, 118 + (38 if has_feedback else 0))
     return (DETAIL_WIDTH, detail_layout(quota_count, has_feedback, has_sparkline).height)
 
 
@@ -1029,19 +1056,20 @@ def anchored_morph_position(x, y, old_w, old_h, new_w, new_h, bounds=None):
 
 
 def normalize_view_mode(value, minimal=False, compact=False):
-    if value in VIEW_MODES:
+    if isinstance(value, str) and value in VIEW_MODES:
         return value
+    # 旧精简卡改用常驻完整面板，保留已有的模块选择。
+    if value == 'compact' or compact:
+        return 'expanded'
     if minimal:
         return 'auto'
-    if compact:
-        return 'compact'
     return 'expanded'
 
 
 def cycle_view_mode(current):
-    order = ('auto', 'compact', 'expanded')
-    if current == 'floating':
-        return 'compact'
+    order = tuple(VIEW_MODES)
+    if current == 'compact':
+        return 'expanded'
     try:
         return order[(order.index(current) + 1) % len(order)]
     except ValueError:

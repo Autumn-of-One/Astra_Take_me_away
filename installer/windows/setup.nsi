@@ -52,8 +52,8 @@ Var Failure
 !insertmacro MUI_LANGUAGE "SimpChinese"
 
 !ifdef DELTA_FROM
-LangString DeltaBase ${LANG_ENGLISH} "This patch requires v${DELTA_FROM} in its original folder. Download the full installer instead."
-LangString DeltaBase ${LANG_SIMPCHINESE} "增量包仅适用于原目录中的 v${DELTA_FROM}。请改用完整安装包。"
+LangString DeltaBase ${LANG_ENGLISH} "This update requires an intact installation of one of these versions in its original folder: ${DELTA_FROM}."
+LangString DeltaBase ${LANG_SIMPCHINESE} "请先确认原目录内已安装以下版本之一且文件完整。${DELTA_FROM}"
 !endif
 
 LangString FinishText ${LANG_ENGLISH} "Setup complete. Astra checks after install or update, on the first turn each day and chat, and on 20% of other turns by default. Dubias uses 3–6 calls. An uncertain result or mismatch adds 3–6 ModelBank calls including retries. Quota or API charges apply. Disable in Fingerprints > Probe settings. Saved choices are kept."
@@ -110,11 +110,21 @@ LangString NotRemoved ${LANG_SIMPCHINESE} "已在程序目录内保留安装清�
     StrCpy $Result 4
 !macroend
 
+; 即便旧客户端已退出，也保留一次安装结果。只记目标版本和退出码。
+!macro SetupResult code
+  ReadEnvStr $R8 "LOCALAPPDATA"
+  StrCpy $R8 "$R8\${ID}"
+  CreateDirectory "$R8"
+  WriteINIStr "$R8\last-install.ini" "setup" "version" "${VERSION}"
+  WriteINIStr "$R8\last-install.ini" "setup" "code" "${code}"
+  SetErrorLevel ${code}
+!macroend
+
 Function .onInit
   System::Call 'kernel32::CreateMutexW(p 0,i 0,w "Local\${ID}-Setup") p.r0 ?e'
   Pop $1
   ${If} $1 != 0
-    SetErrorLevel 2
+    !insertmacro SetupResult 2
     Abort
   ${EndIf}
   ${GetParameters} $Params
@@ -137,21 +147,42 @@ Function .onInit
     MessageBox MB_ICONEXCLAMATION "$(Retained)" /SD IDOK
   ${ElseIf} $Result == 5
     MessageBox MB_ICONEXCLAMATION "$(CleanupPending)" /SD IDOK
-    SetErrorLevel 8
+    !insertmacro SetupResult 8
     Abort
   ${ElseIf} $Result != 0
   ${AndIf} $Result != 1
     MessageBox MB_ICONSTOP "$(RecoveryFailed)" /SD IDOK
-    SetErrorLevel 8
+    !insertmacro SetupResult 8
     Abort
   ${EndIf}
   ReadRegStr $Old HKCU "${REG}" "InstallLocation"
+  ReadRegStr $1 HKCU "${REG}" "DisplayVersion"
+  ${GetOptions} $Params "/UPDATE" $0
+  ${IfNot} ${Errors}
+    StrCpy $Updating 1
+  ${EndIf}
+  ; 应用内更新优先从在运行的旧客户端定位，手动覆盖仅检查选定目录。
+  ${If} $Old == ""
+  ${OrIf} $1 == ""
+    ${If} $Updating == 1
+    ${OrIf} ${FileExists} "$INSTDIR\app\.astra-files"
+      !insertmacro Worker 'repair "$INSTDIR" "$Updating"'
+      ${If} $Result != 0
+        MessageBox MB_ICONSTOP "$(InvalidRecord)" /SD IDOK
+        !insertmacro SetupResult 3
+        Abort
+      ${EndIf}
+      ReadRegStr $Old HKCU "${REG}" "InstallLocation"
+      ReadRegStr $1 HKCU "${REG}" "DisplayVersion"
+    ${EndIf}
+  ${EndIf}
   !ifdef DELTA_FROM
-    ReadRegStr $1 HKCU "${REG}" "DisplayVersion"
+    ; 分隔符也参与匹配，避免 beta.1 错配 beta.10。
+    ${StrLoc} $2 ",${DELTA_FROM}," ",$1," ">"
     ${If} $Old == ""
-    ${OrIf} $1 != "${DELTA_FROM}"
+    ${OrIf} $2 == ""
       MessageBox MB_ICONSTOP "$(DeltaBase)" /SD IDOK
-      SetErrorLevel 31
+      !insertmacro SetupResult 31
       Abort
     ${EndIf}
     StrCpy $INSTDIR $Old
@@ -161,11 +192,9 @@ Function .onInit
   ${AndIfNot} ${Silent}
     StrCpy $INSTDIR $Old
   ${EndIf}
-  ${GetOptions} $Params "/UPDATE" $0
-  ${IfNot} ${Errors}
-    StrCpy $Updating 1
+  ${If} $Updating == 1
     ${If} $Old == ""
-      SetErrorLevel 3
+      !insertmacro SetupResult 3
       Abort
     ${EndIf}
     StrCpy $INSTDIR $Old
@@ -279,7 +308,7 @@ Function Validate
     ${OrIfNot} ${FileExists} "$Old\Uninstall.exe"
     ${OrIfNot} ${FileExists} "$Old\app\AstraHUD.exe"
       MessageBox MB_ICONSTOP "$(InvalidRecord)" /SD IDOK
-      SetErrorLevel 4
+      !insertmacro SetupResult 4
       Abort
     ${EndIf}
   ${EndIf}
@@ -291,7 +320,7 @@ Function Validate
     ${OrIf} $2 == 0
     ${OrIf} $3 == 0
       MessageBox MB_ICONSTOP "$(ProtectedFolder)" /SD IDOK
-      SetErrorLevel 5
+      !insertmacro SetupResult 5
       Abort
     ${EndIf}
     ; 逐级检查到已存在的目录。仅文件或路径不存在时才允许新建。
@@ -328,7 +357,7 @@ Function Validate
       StrCmp $0 -1 inaccessible
       ${If} $0 == 1
         MessageBox MB_ICONSTOP "$(EmptyFolder)" /SD IDOK
-        SetErrorLevel 5
+        !insertmacro SetupResult 5
         Abort
       ${EndIf}
     ${EndIf}
@@ -336,11 +365,11 @@ Function Validate
       ${StrLoc} $1 "$INSTDIR\" "$Old\" ">"
       ${If} $1 == 0
         MessageBox MB_ICONSTOP "$(OldSubfolder)" /SD IDOK
-        SetErrorLevel 6
+        !insertmacro SetupResult 6
         Abort
       ${EndIf}
       MessageBox MB_YESNO|MB_ICONQUESTION "$(Migrate)" /SD IDNO IDYES +3
-      SetErrorLevel 7
+      !insertmacro SetupResult 7
       Abort
     ${EndIf}
   ${EndIf}
@@ -349,7 +378,7 @@ Function Validate
     GetInstDirError $1
     ${If} $1 == 2
       MessageBox MB_ICONSTOP "$(DiskSpace)"
-      SetErrorLevel 8
+      !insertmacro SetupResult 8
       Abort
     ${ElseIf} $1 != 0
       Goto invalid
@@ -359,11 +388,11 @@ Function Validate
   Return
   invalid:
     MessageBox MB_ICONSTOP "$(InvalidPath)" /SD IDOK
-    SetErrorLevel 10
+    !insertmacro SetupResult 10
     Abort
   inaccessible:
     MessageBox MB_ICONSTOP "$(FolderAccess)" /SD IDOK
-    SetErrorLevel 11
+    !insertmacro SetupResult 11
     Abort
 FunctionEnd
 
@@ -422,7 +451,7 @@ Section
   ${ElseIf} $Result != 0
     Goto rollback
   ${EndIf}
-  SetErrorLevel 0
+  !insertmacro SetupResult 0
   Goto done
 
   rollback:
@@ -434,7 +463,7 @@ Section
       ${If} $Failure == 24
       ${AndIf} $Result == 1
         MessageBox MB_ICONSTOP "$(DeltaBase)" /SD IDOK
-        SetErrorLevel 31
+        !insertmacro SetupResult 31
         Abort
       ${EndIf}
     !endif
@@ -442,6 +471,7 @@ Section
     ${AndIf} $Result != 1
     ${AndIf} $Result != 3
       MessageBox MB_ICONSTOP "$(RecoveryFailed)" /SD IDOK
+      StrCpy $Failure 8
     ${ElseIf} $Failure == 25
       MessageBox MB_ICONSTOP "$(DiskSpace)" /SD IDOK
     ${ElseIf} $Failure == 26
@@ -463,7 +493,12 @@ Section
   failed:
     MessageBox MB_ICONSTOP "$(InstallFail)" /SD IDOK
   stop:
-    SetErrorLevel 8
+    ${If} $Failure >= 20
+    ${AndIf} $Failure <= 26
+      !insertmacro SetupResult $Failure
+    ${Else}
+      !insertmacro SetupResult 8
+    ${EndIf}
     Abort
   done:
 SectionEnd

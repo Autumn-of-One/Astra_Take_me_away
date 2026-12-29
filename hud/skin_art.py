@@ -99,7 +99,6 @@ def shell(p, w, h, radius, t):
 
 
 def chip(p, box, t, color, *, badge=False, radius=9):
-    # Fingerprint badges retain the original five solid semantic colours.
     style = t['chip_style']
     if t['shell']=='industrial':
         return steam.chip(p,box,t,color,badge)
@@ -426,7 +425,7 @@ def quota_bar(p, x, y, width, remaining, color, segments, t):
 
 def dial(p, box, percent, ticks, t):
     if t['shell']=='industrial':
-        return steam.fuel_dial(p,box,percent,ticks)
+        return steam.countdown_gauge(p,box,percent,ticks)
     if t['shell']=='forest':
         return forest.tree_ring(p,box,percent,'',t,ticks)
     p.save()

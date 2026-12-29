@@ -36,19 +36,23 @@ from composer import pace_ink
 from dubias_local import PROBE_COUNT, TurnRanking, guard_subscription, native_codex
 from auto_probe import AutoProbe, INSTALL_REASONS, REVIEW
 from hud_model import (
-    DETAIL_WIDTH, HUD_NAME, SPEED_HEIGHT, METRICS_HEIGHT, VIEW_MODES, DISPLAY_GROUPS, context_rows, cost_buttons, cost_detail_layout,
+    DETAIL_WIDTH, HUD_NAME, SPEED_HEIGHT, METRICS_HEIGHT, VIEW_MODES, DISPLAY_GROUPS, context_rows, cost_detail_layout,
     detail_layout, hud_dimensions,
 )
 from native_window import apply_acrylic, configure_hwnd, show_hwnd_noactivate
 from placement import OverlayPlacement
 from sizing import compute_drag_resize, effective_scale
-from skins import SKINS, hud_theme
+from skins import GLOBAL_THEMES, SKINS, hud_theme
 import skin_ocean
 import skin_industrial as steam
 import skin_forest
 import skin_art
 from skin_scene import motion_allowed
 import skin_cosmos
+import global_cosmos
+from global_ocean import OceanFrame
+from global_view import client_frame, sample_regions, sample_surface, surface_matches, surface_style
+from scene_restart import SceneRestart
 from hud_model import QUOTA_ROW_HEIGHT
 from transparent import DEFAULT_BG, background_color, mix, palette, sample_points
 from runtime import RuntimeEngine
@@ -259,6 +263,18 @@ class QtHUDWindow(QWidget, RuntimeEngine, DialogActions, HUDPainting):
         self._hover_tooltip: str = ''
         self._tooltip = _TooltipBubble()
         self._watch_dialog = None
+        self.global_view = self._create_global_view() if os.name == 'nt' and not demo else None
+        self._theme_check_at = 0
+        self._surface_task = None
+        self._scene_host = self._scene_color = self._scene_style = None
+        self._scene_hints = set()
+        self.palette_dialog = None
+        self.scene_restart = SceneRestart(self)
+        self._offer_palette = False
+        self._theme_hint = _TooltipBubble()
+        self._theme_hint_timer = QTimer(self)
+        self._theme_hint_timer.setSingleShot(True)
+        self._theme_hint_timer.timeout.connect(self._theme_hint.hide)
         self.settings_dialog = None
         self.display_dialog = None
         self.guard_dialog = None
@@ -326,7 +342,7 @@ class QtHUDWindow(QWidget, RuntimeEngine, DialogActions, HUDPainting):
 
         self._expanded_cache = None
         self._idle_frame = None
-        self._ready_sections = (False, False, False, 0)
+        self._ready_sections = (False, False, False)
         self._apply_skin_palette()
         self._sync_size_immediate()
         self.hide()
@@ -415,6 +431,11 @@ class QtHUDWindow(QWidget, RuntimeEngine, DialogActions, HUDPainting):
 
     def _ui_hide(self):
         self._appear_timer.stop()
+        if not self.scene_restart.process:
+            self._theme_hint.hide()
+        self._theme_check_at = 0
+        if self.global_view:
+            self.global_view.suspend()
         if self._watch_dialog and not self._watch_dialog.keep_visible and self._watch_dialog.isVisible():
             self._watch_dialog.hide()
         self._expand_timer.stop()
@@ -538,8 +559,6 @@ class QtHUDWindow(QWidget, RuntimeEngine, DialogActions, HUDPainting):
     def _target_display_state(self):
         if self.view_mode == 'expanded':
             return 'expanded'
-        if self.view_mode == 'compact':
-            return 'compact'
         return 'expanded' if self.panel_open else 'pill'
 
     def _needs_context_mix(self):
@@ -553,8 +572,6 @@ class QtHUDWindow(QWidget, RuntimeEngine, DialogActions, HUDPainting):
     def _corner_radius(self):
         if self._display_state == 'pill':
             return self.logical_height / 2.0
-        if self._display_state == 'compact':
-            return 14.0
         return 16.0
 
     def _placement_frame(self):
@@ -609,12 +626,6 @@ class QtHUDWindow(QWidget, RuntimeEngine, DialogActions, HUDPainting):
             # 精简后的胶囊收回空白，保留最右侧的更新和展开入口。
             hidden = self.display_options['mini']
             width -= sum(size for key, size in (('fingerprint', 58), ('speed', 72), ('pace', 54)) if key in hidden)
-        if state == 'compact':
-            hidden = self.display_options['card']
-            if 'speed' in hidden and 'status' in hidden:
-                height -= 42
-            if 'rounds' in hidden and 'quota' in hidden:
-                height -= 32
         return width, height
 
     def _expanded_parts(self, snap):
@@ -641,34 +652,29 @@ class QtHUDWindow(QWidget, RuntimeEngine, DialogActions, HUDPainting):
             return max(minimum, math.ceil(bounds.height()))
 
         cost = snap['cost']
-        col_width = (width - 32) / 2 - 3
-        amounts = cost_buttons(cost, self.cost_scope)
-        inline_cost = self.skin == 'ocean' and self._cost_fits_row(width-32, amounts)
-        if self.skin == 'cosmos':
-            font = self._font(9, medium=True, family='sans')
-            amount_height = max(text_height(font, self.ui(label).lstrip('▸▾▴▶▼ '), cell-15, 22)
-                                for (_, label), (_, cell) in zip(amounts, skin_cosmos.price_cells(width)))
-        else:
-            amount_height = max(text_height(self._font(11, medium=True), self.ui(value), col_width-8, 22)
-                                for _, value in amounts)
+        # 汇总栏固定列宽和行高，只有手动展开才为说明及明细分配空间。
+        inline_cost = self.skin == 'ocean'
         if breakdown is None:
             breakdown = self._cost_detail(cost, width)
         timing = bool(snap['turn']['timing'])
         trend = bool(snap['turn']['sparkline'] or (not self.loading and snap['turn']['active'] and timing))
         context = bool(snap.get('context_window') or timing)
-        note_height = text_height(self._font(9.5), cost['note'], width-34, 14) if cost['note'] else 0
+        note_height = text_height(self._font(9.5), cost['note'], width-34, 14) if breakdown.height and cost['note'] else 0
         # 切换时仅保留模块占位，绝不沿用旧会话的数值、曲线和交互区域。
         if (snap['header']['status_code'] == 'loading' and not snap['feedback']['visible']
-                and not (timing or trend or context or note_height)):
-            timing, trend, context, note_height = self._ready_sections
+                and not (timing or trend or context)):
+            timing, trend, context = self._ready_sections
         elif not self.loading and not self.error:
-            self._ready_sections = timing, trend, context, note_height
+            self._ready_sections = timing, trend, context
         return detail_layout(
             len(snap['quotas']), snap['feedback']['visible'], trend,
             inline_cost=inline_cost, cost_inset=(skin_cosmos.COST_INSET if self.skin=='cosmos'
                                                  else skin_ocean.COST_INSET if self.skin=='ocean' else 6 if self.skin in ('forest','industrial') else 0),
             quota_row_height=skin_cosmos.ROW_HEIGHT if self.skin=='cosmos' else QUOTA_ROW_HEIGHT,
-            amount_height=amount_height,
+            ant_height={'cosmos': 40, 'industrial': 38, 'forest': 25}.get(self.skin, 20),
+            # 海洋的常规底景容纳单行金额，其余精选主题还留出标题行。
+            scenery_height={'ocean': 38, 'forest': 57, 'industrial': 57, 'cosmos': 57}.get(self.skin, 0),
+            amount_height=22,
             note_height=note_height,
             breakdown_height=breakdown.height,
             context_open=self.context_open and bool(snap.get('context_window')),
@@ -744,6 +750,18 @@ class QtHUDWindow(QWidget, RuntimeEngine, DialogActions, HUDPainting):
             self.setGeometry(self._morph_end_geom)
         self._refresh_acrylic()
         self.update()
+
+    def set_hover_opens_panel(self, enabled):
+        super().set_hover_opens_panel(enabled)
+        if not enabled:
+            self._expand_timer.stop()
+            self._collapse_timer.stop()
+            self._tooltip.hide()
+            self._hover_tooltip = ''
+            # 只收起悬停产生的预览，保留用户点击展开的面板。
+            if self.view_mode in ('auto', 'floating') and self.panel_open and not self.composer_clicked:
+                self.panel_open = False
+                self._morph_to_state('pill')
 
     def _commit_hover_expand(self):
         if self._hover_target == 'update-notice':
@@ -853,6 +871,8 @@ class QtHUDWindow(QWidget, RuntimeEngine, DialogActions, HUDPainting):
                 self.app_active = False
                 self._ui_hide()
                 return
+            if self.global_view:
+                self._sync_global_view()
             if self.composer_strip and self._display_state == 'pill':
                 self.update_composer_dots(self._paint_snapshot['composer'][2])
             allowed = self._sampling_windows()
@@ -875,6 +895,8 @@ class QtHUDWindow(QWidget, RuntimeEngine, DialogActions, HUDPainting):
             if self.skin == 'transparent' and not inline and time.monotonic() - self.color_sample_at >= 1.0:
                 self._sample_panel_background(allowed)
         else:
+            if self.global_view:
+                self.global_view.suspend()
             self._set_hover(False)
 
     def _sampling_windows(self):
@@ -900,6 +922,169 @@ class QtHUDWindow(QWidget, RuntimeEngine, DialogActions, HUDPainting):
             self.update()
 
     # --- Preference actions ---
+    def _theme_message(self, message):
+        # 独立于悬停提示和标题，收起到输入栏时也能看到切换结果。
+        self._theme_hint.show_tip(self.ui(message), self.geometry().center(), self._active_theme())
+        self._theme_hint_timer.start(9000)
+
+    def _reset_scene_check(self):
+        self._offer_palette = False
+        self._theme_hint.hide()
+        self._theme_check_at = 0
+        self._surface_task = None
+        self._scene_color = self._scene_style = None
+        self._scene_hints.clear()
+        if self.palette_dialog:
+            self.palette_dialog.close()
+            self.palette_dialog.deleteLater()
+            self.palette_dialog = None
+
+    def _check_scene_background(self, native):
+        # 仅在宿主可见时后台采样，切窗丢弃旧结果，不在界面线程等待桌面取色。
+        hwnd = self.host['hwnd']
+        size = native.get('width'),native.get('height')
+        sky = self.global_view if self.global_theme == 'cosmos' else None
+        resized = sky and sky.sample_size not in (None,size)
+        if sky:
+            sky.sample_size = size
+        if self._scene_host != hwnd or resized:
+            if sky:
+                sky.balance = None
+            if self._surface_task is not None:
+                self._surface_task.cancel()
+            self._surface_task = None
+            self._theme_check_at = time.monotonic()+.25 if resized else 0
+        if self._scene_host != hwnd:
+            self._scene_host = hwnd
+            self._scene_color = self._scene_style = None
+            self._scene_hints.clear()
+        if self._surface_task is not None:
+            if not self._surface_task.done():
+                return
+            sample = self._surface_task.result()
+            self._surface_task = None
+            if sky and isinstance(sample,tuple):
+                sample,balance = sample
+                if all(sample.values()):
+                    sky.set_balance(balance)
+            color = sample.get('正文') if isinstance(sample,dict) else sample
+            if color:
+                self._scene_color = color
+                self._scene_style = surface_style(color, self._scene_style)
+                if self.scene_restart.checking:
+                    if isinstance(sample,dict):
+                        self.scene_restart.observe(sample)
+                    return
+                if self.scene_restart.deferred:
+                    self._show_scene_palette()
+                    return
+                if self.palette_dialog and self.palette_dialog.isVisible():
+                    self.palette_dialog.update_background(color)
+                offer, self._offer_palette = self._offer_palette, False
+                if self.scene_restart.process or self.scene_restart.problem:
+                    return
+                if self._scene_matched():
+                    self._theme_hint.hide()
+                elif self.global_theme not in self._scene_hints:
+                    self._scene_hints.add(self.global_theme)
+                    if self.global_theme not in self.display_options.get('hidden_scene_tips', []):
+                        if offer:
+                            self._show_scene_palette()
+                        else:
+                            self._theme_message(self._scene_guidance())
+        now = time.monotonic()
+        if now >= self._theme_check_at:
+            self._theme_check_at = now + (1.5 if self.scene_restart.checking else 8 if self._scene_ready() else 2)
+            if sky and all(size) and min(size) >= 100:
+                layer = sky.chart if sky.isVisible() else None
+                self._surface_task = sky.sampler.submit(global_cosmos.sample_sky, self.desktop_colors,
+                                                        hwnd, native, layer, sky.balance)
+            elif self.scene_restart.checking and not sky:
+                layer = self.global_view.water if self.global_view.isVisible() else None
+                self._surface_task = self.log_pool.submit(sample_regions, self.desktop_colors, hwnd, native, layer)
+            else:
+                self._surface_task = self.log_pool.submit(sample_surface, self.desktop_colors, hwnd, native)
+
+    def _scene_ready(self):
+        if self.global_theme == 'cosmos':
+            return self._scene_style in ('black','gray')
+        return self.global_theme == 'ocean' and self._scene_style == 'light'
+
+    def _scene_matched(self):
+        return self._scene_ready() and surface_matches(self.global_theme, self._scene_color)
+
+    def _scene_status(self):
+        if self.scene_restart.checking:
+            return '正在验证重启后的配色。'
+        if self.scene_restart.problem:
+            return '上次配色未通过验证'
+        if not self._scene_color:
+            return '正在检测底色'
+        if self._scene_ready():
+            return '已匹配' if self._scene_matched() else '已显示，配色有差异'
+        return '等待深色背景' if self.global_theme == 'cosmos' else '等待浅色背景'
+
+    def _scene_guidance(self):
+        if self.global_theme == 'cosmos':
+            if self._scene_ready():
+                return '星空已开启。在「Codex 全局主题 → 全局主题配色」可应用近黑色背景。'
+            return '星空需要深色背景。请在「Codex 全局主题 → 全局主题配色」应用配色并重启。'
+        if self._scene_ready():
+            return '海洋已开启。在「Codex 全局主题 → 全局主题配色」可应用浅海蓝背景。'
+        return '海洋需要浅色背景。请在「Codex 全局主题 → 全局主题配色」应用配色并重启。'
+
+    def _sync_global_view(self):
+        native = client_frame(self.host) if self.visible and self.app_active else None
+        if not native:
+            self.global_view.suspend()
+            return
+        self._check_scene_background(native)
+        if not self._scene_ready():
+            self.global_view.suspend()
+            return
+        frame = _qt_host_frame(native, QApplication.screens())
+        area = QRect(frame['x'], frame['y'], frame['width'], frame['height'])
+        options = self.display_options
+        motion = options.get('global_motion', True)
+        if self.global_theme == 'ocean':
+            self.global_view.sync(area, self.host['hwnd'], motion)
+            return
+        self.global_view.sync(area, self.host['hwnd'], motion,
+                             options.get('sky_location', global_cosmos.BEIJING),
+                             options.get('sky_labels', False), self.ui.en, self._scene_style,
+                             lines=options.get('sky_lines', True))
+
+    def _create_global_view(self):
+        if self.global_theme == 'ocean':
+            return OceanFrame()
+        if self.global_theme == 'cosmos':
+            return global_cosmos.SkyFrame()
+        return None
+
+    def set_global_view(self, scene, *, interactive=False):
+        if self.closed or self._demo_mode or os.name != 'nt' or scene not in GLOBAL_THEMES:
+            return
+        if self.scene_restart.process:
+            self._theme_message('正在等待 Codex 退出。')
+            return
+        if scene == self.global_theme:
+            if interactive and self.global_view and (self.scene_restart.problem or not self._scene_matched()):
+                self._show_scene_palette()
+            return
+        # 全局场景和浮窗各自保留选择，切换其中一个不重建另一个。
+        self.scene_restart.stop()
+        self.scene_restart.problem = ''
+        self._reset_scene_check()
+        if self.global_view:
+            self.global_view.dispose()
+        self.global_theme = scene
+        self.global_view = self._create_global_view()
+        if not self.save_preferences():
+            self._theme_message('本次选择已应用，但未能保存。')
+        if self.global_view:
+            self._offer_palette = interactive
+            self._sync_global_view()
+
     def apply_skin(self):
         if self._scene:
             # 动画回调会引用旧场景，先断开引用再释放该主题的贴图。
@@ -916,7 +1101,12 @@ class QtHUDWindow(QWidget, RuntimeEngine, DialogActions, HUDPainting):
         self._collapse_timer.stop()
         self.panel_open = False
         self._hold_pill = self.minimal and self.hover_opens_panel
-        self._morph_to_state(self._target_display_state())
+        if self.minimal:
+            # 手动收起直接切到输入栏或胶囊，不让过渡动画阻塞下一帧归位。
+            self._sync_size_immediate()
+            self.update()
+        else:
+            self._morph_to_state(self._target_display_state())
         self._show_toast(f'视图：{VIEW_MODES[self.view_mode].split("（")[0]}')
 
     def _ui_scale_changed(self):
@@ -925,6 +1115,8 @@ class QtHUDWindow(QWidget, RuntimeEngine, DialogActions, HUDPainting):
         self._show_toast(f'缩放：{self.scale:.0%}')
 
     def _ui_pin_changed(self):
+        if self.display_dialog:
+            self.display_dialog.pin_toggle.setChecked(self.pin)
         self._show_toast('位置已锁定' if self.pin else '位置已解锁（可拖动）')
 
     def _sync_pulse_timer(self, active):
@@ -1039,7 +1231,7 @@ class QtHUDWindow(QWidget, RuntimeEngine, DialogActions, HUDPainting):
             speed, pace, waiting = snap['composer']
             self.update_composer_dots(waiting)
             badge = self._small_probe_badge()
-            key = (self.composer_strip.logical_width, self.render_scale, self.composer_background,
+            key = (self.composer_strip.logical_width, self.render_scale, self.composer_background, self.skin,
                    self.update_available and self.update_available['version'],
                    tuple(self.display_options['mini']), badge, bool((badge or self.update_available) and waiting),
                    speed, pace, snap['turn'].get('output_state'), snap['turn'].get('tool_active'), snap['turn'].get('first_wait'),
@@ -1170,6 +1362,8 @@ class QtHUDWindow(QWidget, RuntimeEngine, DialogActions, HUDPainting):
 
     def _update_pointer_target(self, lpos):
         action, tip, rect = self._hit_test(lpos)
+        if not self.hover_opens_panel:
+            tip = ''
         if action != self._hover_target or tip != self._hover_tooltip:
             self._hover_target = action
             self._hover_tooltip = tip
@@ -1390,6 +1584,10 @@ class QtHUDWindow(QWidget, RuntimeEngine, DialogActions, HUDPainting):
                 self._show_toast('正在重新读取日志…')
         elif action in ('cost-turn', 'cost-session'):
             self.toggle_cost_detail(action.removeprefix('cost-'))
+        elif action == 'cost-collapse' and self.cost_scope:
+            self.toggle_cost_detail(self.cost_scope)
+        elif action == 'cost-notice':
+            self.toggle_cost_detail(self.cost_scope or 'session')
         elif action.startswith('cost-round-'):
             self.navigate_cost_rounds(action)
         elif action == 'expand-pill':
@@ -1400,26 +1598,20 @@ class QtHUDWindow(QWidget, RuntimeEngine, DialogActions, HUDPainting):
             self.save_preferences()
             self._morph_to_state('expanded')
         elif action == 'collapse':
-            if self.view_mode in ('expanded', 'compact'):
-                self.set_view_mode('auto')
-                return
-            self.composer_clicked = False
-            self._hold_pill = True
-            self._expand_timer.stop()
-            self.panel_open = False
-            self.save_preferences()
-            self._morph_to_state('pill')
+            self.set_view_mode('floating' if self.view_mode == 'floating' else 'auto')
 
     def reset_account(self):
         if self._scene:
             self._scene = type(self._scene)()
         self._idle_frame = None
-        self._ready_sections = (False, False, False, 0)
+        self._ready_sections = (False, False, False)
         self.context_open = False
         if self.guard_dialog:
             self.guard_dialog.reject()
         self.guard_poller.close()
         self.auto_probe.reset_login()
+        if self.settings_dialog:
+            self.settings_dialog.sync_proxy()
         self._turn_rank.close()
         self._turn_rank.results.clear()
         if self._watch_dialog:
@@ -1453,6 +1645,18 @@ class QtHUDWindow(QWidget, RuntimeEngine, DialogActions, HUDPainting):
                                     running=bool(auto.guard_batch), error=auto.guard.error or self.guard_poller.error)
         value['fingerprint'] = latest.snapshot() if latest else dict(
             signal='idle', last_at=None, used=None, grade='', confidence=None, source=None)
+        value['global_theme'] = self.global_theme
+        value['global_theme_ready'] = self._scene_ready()
+        if self.global_view and self.global_theme == 'ocean':
+            sea = self.global_view
+            value['global_ocean'] = dict(visible=sea.isVisible(), bounds=sea.geometry().getRect(),
+                                         animating=sea.school.isVisible(), night=sea.night)
+        elif self.global_view:
+            sky = self.global_view
+            value['global_sky'] = dict(visible=sky.isVisible(), bounds=sky.geometry().getRect(),
+                                       balanced_edges=bool(sky.balance),
+                                       animating=sky.meteor.isVisible(), stars=sky.counts[0], style=sky.style_key,
+                                       figures=sky.counts[1], chart_time=sky.chart_key[2] if sky.chart_key else None)
         # 标记窗口的实际可见性，避免把“已设为展开”误当成“可见”。
         for name, surface in (('hud', self), ('model_panel', self._watch_dialog)):
             if not surface or not surface.isVisible() or surface.isMinimized():
@@ -1519,8 +1723,6 @@ class QtHUDWindow(QWidget, RuntimeEngine, DialogActions, HUDPainting):
                 layer.setRenderHint(QPainter.Antialiasing, False)
             if self._display_state == 'pill' or h < 72:
                 self._paint_pill(layer, w, h, snap, theme)
-            elif self._display_state == 'compact':
-                self._paint_compact(layer, w, h, snap, theme)
             else:
                 self._paint_expanded(layer, w, h, snap, theme)
         scene.paint(p)
@@ -1557,8 +1759,7 @@ class QtHUDWindow(QWidget, RuntimeEngine, DialogActions, HUDPainting):
         if (self._hit_regions and not self._toast_text and not (self.composer_strip and self._display_state == 'pill')
                 and self._morph_anim.state() == QVariantAnimation.Stopped
                 and event.region().subtracted(self._pulse_region()).isEmpty()):
-            x, y, radius = {'expanded': (20, 23, 16), 'compact': (18, 22, 14),
-                            'pill': (19, h/2, h/2)}[self._display_state]
+            x, y, radius = (19, h/2, h/2) if self._display_state == 'pill' else (20, 23, 16)
             self._draw_card_shell(p, w, h, radius, theme)
             if self._margin_motion:
                 skin_art.margin_effect(p, w, h, theme, time.monotonic())
@@ -1589,8 +1790,6 @@ class QtHUDWindow(QWidget, RuntimeEngine, DialogActions, HUDPainting):
             self._paint_composer_strip(p, w, h, snap)
         elif self._display_state == 'pill' or h < 72.0:
             self._paint_pill(p, w, h, snap, theme)
-        elif self._display_state == 'compact':
-            self._paint_compact(p, w, h, snap, theme)
         else:
             self._paint_expanded(p, w, h, snap, theme)
 
@@ -1606,11 +1805,6 @@ class QtHUDWindow(QWidget, RuntimeEngine, DialogActions, HUDPainting):
                 self._activity_timer.start()
         else:
             self._activity_timer.stop()
-        probe = self._latest_probe() if self._display_state == 'compact' else None
-        if probe and probe.signal in ('mismatch', 'retry', 'uncertain'):
-            signal = probe.lamp
-            p.setPen(QPen(QColor(self._lamp_color(signal, theme)), 2.5, Qt.SolidLine, Qt.RoundCap))
-            p.drawLine(QPointF(w/2-13, h-3), QPointF(w/2+13, h-3))
 
     def bind(self, ident, manual=False):
         if self._demo_mode:
@@ -1643,6 +1837,10 @@ class QtHUDWindow(QWidget, RuntimeEngine, DialogActions, HUDPainting):
     def _stop_services(self, manual):
         if self.closed:
             return
+        self.scene_restart.stop()
+        if self.global_view:
+            self.global_view.dispose()
+            self.global_view = None
         self.shutdown_background(manual=manual)
         if getattr(self, '_demo_tick_timer', None):
             self._demo_tick_timer.stop()
@@ -1659,6 +1857,10 @@ class QtHUDWindow(QWidget, RuntimeEngine, DialogActions, HUDPainting):
         ):
             t.stop()
         self._tooltip.close()
+        self._theme_hint_timer.stop()
+        self._theme_hint.close()
+        if self.palette_dialog:
+            self.palette_dialog.close()
         if self.settings_dialog:
             self.settings_dialog.close()
         if self.display_dialog:

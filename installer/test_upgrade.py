@@ -65,6 +65,9 @@ class Channel(BaseHTTPRequestHandler):
     mode = 'bad_signature'
     downloads = []
     delta = None
+    assets = []
+    stable_version = None
+    dedicated_only = False
 
     def do_GET(self):
         beta = release.BETA_VERSION.fullmatch(NEW)
@@ -72,11 +75,11 @@ class Channel(BaseHTTPRequestHandler):
             self.send_response(200)
             self.end_headers()
             self.wfile.write(json.dumps([dict(tag_name='v'+NEW, prerelease=True, draft=False,
-                target_commitish='Beta', assets=[dict(name=MANIFEST), dict(name=package(NEW).name)])]).encode())
+                target_commitish='Beta', assets=[dict(name=name) for name in self.assets])]).encode())
             return
         stable = self.path == '/releases/latest/download/'+MANIFEST
         if stable or (beta and self.path == f'/releases/download/v{NEW}/'+MANIFEST):
-            data = json.loads((DIST / (OLD if stable and beta else NEW) / MANIFEST).read_text())
+            data = json.loads((DIST / (self.stable_version if stable and beta else NEW) / MANIFEST).read_text())
             if self.mode == 'bad_signature':
                 signature = data['signature']
                 data['signature'] = ('B' if signature[0] == 'A' else 'A') + signature[1:]
@@ -84,7 +87,7 @@ class Channel(BaseHTTPRequestHandler):
             self.send_response(200)
             self.end_headers()
             self.wfile.write(body)
-        elif self.path in {f'/releases/download/v{NEW}/'+name for name in (package(NEW).name, self.delta) if name}:
+        elif self.path in {f'/releases/download/v{NEW}/'+name for name in self.assets if name.endswith('.exe')}:
             name = self.path.rsplit('/', 1)[1]
             Channel.downloads.append(name)
             if self.mode == 'offline':
@@ -125,7 +128,13 @@ def click(name):
 def install_into_empty_directory():
     # Check the real silent installer, including entries often hidden by Explorer.
     # NSIS expects the unquoted /D= argument last, including when it contains spaces.
-    command = f'"{package(OLD)}" /S /D={DEST}'
+    # 纯增量内测版不能新装。先装它支持的正式版，再用兼容增量还原起测版本。
+    old_item = json.loads((DIST/OLD/MANIFEST).read_text())['release']
+    seed = OLD
+    if old_item.get('delta_only'):
+        seed = next(v for v in old_item['compat_from'] if release.STABLE_VERSION.fullmatch(v))
+        check_package(seed)
+    command = f'"{package(seed)}" /S /D={DEST}'
     DEST.mkdir(parents=True)
     child = DEST/'空文件夹'
     child.mkdir()
@@ -147,6 +156,8 @@ def install_into_empty_directory():
     assert not any(DEST.iterdir())
     subprocess.run(command, check=True)
     assert EXE.is_file()
+    if seed != OLD:
+        subprocess.run([str(package(OLD)), '/S'], check=True)
 
 
 def until(condition, timeout=60):
@@ -250,7 +261,7 @@ def recovery_matrix(upgraded_theme):
         marker = directory/'not-from-setup.txt'
         with marker.open('xb') as stream:
             stream.write(b'keep')
-        status(run(), 8)
+        status(run(), 26)
         assert marker.read_bytes() == b'keep' and not control.exists()
         marker.unlink()
         directory.rmdir()
@@ -262,17 +273,17 @@ def recovery_matrix(upgraded_theme):
     until(control.exists)
     with deny_rename(control):
         until(lambda: 'replace attempt=1 ' in trace.read_text()[offset:])
-    status(p, 8)
+    status(p, 20)
     assert 'TEST: stop' in trace.read_text()[offset:]
     unchanged()
     print('PASS 21 journal lock retried, stop refused, original installation unchanged')
     with deny_rename(DEST/'app'):
-        status(run(), 8)
+        status(run(), 21)
     unchanged()
     assert 'move app attempt=20' in trace.read_text()
     print('PASS 22 backup blocked by real handle')
     with deny_rename(DEST/'Uninstall.exe'):
-        status(run(), 8)
+        status(run(), 23)
     unchanged()
     print('PASS 23 locked uninstaller prevented metadata replacement')
     offset = len(trace.read_text())
@@ -280,7 +291,7 @@ def recovery_matrix(upgraded_theme):
         p = run('registered')
         until(lambda: 'replace attempt=1 ' in trace.read_text()[offset:])
     # 解锁后必须完成登记，随后由故障注入触发回滚，不能用任意失败冒充通过。
-    status(p, 8)
+    status(p, 23)
     assert 'TEST: registered' in trace.read_text()[offset:]
     unchanged()
     print('PASS 23 transient file lock retried, registration completed and rolled back')
@@ -303,7 +314,7 @@ def recovery_matrix(upgraded_theme):
     p.wait(timeout=15)
     assert (backup/'AstraHUD.exe').is_file() and control.exists()
     print('Interrupted setup after directory switch')
-    status(run('stop'), 8)
+    status(run('stop'), 20)
     unchanged()
     assert not control.exists()
     print('PASS 27 interrupted swap recovered before Validate')
@@ -315,7 +326,7 @@ def recovery_matrix(upgraded_theme):
     until(incoming.exists)
     start = time.monotonic()
     with deny_rename(incoming):
-        status(p, 8)
+        status(p, 22)
         held = time.monotonic() - start
         assert held >= 5 and 'move .incoming attempt=20' in trace.read_text()
         unchanged()
@@ -373,6 +384,7 @@ def main():
     parser.add_argument('--uninstall', action='store_true', help='Uninstall the test instance after a successful run')
     parser.add_argument('--recovery', action='store_true', help='Run destructive failure cases only in a new test root')
     parser.add_argument('--missing-base', action='store_true', help='Simulate a missing runtime file in a fresh delta test')
+    parser.add_argument('--missing-registration', action='store_true', help='Exercise repair in an isolated test profile')
     parser.add_argument('--root', type=Path, help='New test directory for both program and test data')
     args = parser.parse_args()
     if not __debug__:
@@ -390,14 +402,30 @@ def main():
     print(f'Test installers: {OLD} -> {NEW} in {DIST}', flush=True)
     if args.recovery and not args.root:
         parser.error('--recovery requires --root')
-    delta = json.loads((DIST/NEW/MANIFEST).read_text())['release'].get('delta')
-    if delta and delta['from'] == OLD and version_key(OLD) >= Version('1.3.0'):
+    item = json.loads((DIST/NEW/MANIFEST).read_text())['release']
+    Channel.assets = [f.name for f in (DIST/NEW).iterdir() if f.is_file()]
+    if release.BETA_VERSION.fullmatch(NEW):
+        Channel.stable_version = max((p.name for p in DIST.iterdir() if release.STABLE_VERSION.fullmatch(p.name)
+                                      and version_key(p.name) <= version_key(OLD) and (p/MANIFEST).is_file()),
+                                     key=version_key)
+        # 新客户端的回环源刻意不提供标准文件名，确保真正覆盖纯增量发现流程。
+        Channel.dedicated_only = item.get('delta_only') and version_key(OLD) >= Version('1.4.1-beta.3')
+        if Channel.dedicated_only:
+            Channel.assets.remove(package(NEW).name)
+    # 复现实装旧客户端的选择。beta.2 起识别多来源，beta.3 起不再回退到兼容包。
+    delta = item.get('delta')
+    if version_key(OLD) >= Version('1.4.1-beta.2') and item.get('deltas'):
+        delta = next((d for d in item['deltas'] if d['from'] == OLD), None)
+    if (delta and delta['from'] == OLD and version_key(OLD) >= Version('1.3.0')
+            and (delta['size'] < item['size'] or version_key(OLD) >= Version('1.4.1-beta.3'))):
         Channel.delta = f'{APP}-delta-{OLD}-to-{NEW}-windows-x64.exe'
         assert delta['file'] == Channel.delta
         path = DIST/NEW/Channel.delta
         assert path.stat().st_size == delta['size'] and hashlib.sha256(path.read_bytes()).hexdigest() == delta['sha256']
-    if args.missing_base and (not args.root or args.recovery or not Channel.delta):
+    if args.missing_base and (not args.root or args.recovery or not Channel.delta or item.get('delta_only')):
         parser.error('--missing-base requires an isolated upgrade with a matching delta')
+    if args.missing_registration and (not args.root or args.recovery or args.missing_base):
+        parser.error('--missing-registration requires a separate test root')
     if args.root:
         folder = args.root.resolve()
         folder.mkdir(parents=True)
@@ -418,7 +446,7 @@ def main():
     with ThreadingHTTPServer(('127.0.0.1',49261), Channel) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
-            exercise(args.recovery, server, args.missing_base)
+            exercise(args.recovery, server, args.missing_base, args.missing_registration)
         finally:
             server.shutdown()
     if args.uninstall:
@@ -427,13 +455,14 @@ def main():
         print('PASS. Installed test profile retained for manual wizard checks.', flush=True)
 
 
-def exercise(recovery, server, missing_base):
+def exercise(recovery, server, missing_base, missing_registration):
     install_into_empty_directory()
     process = subprocess.Popen([str(EXE)])
     wait('instance.json', lambda state: state['version'] == OLD and state['pid'] == process.pid)
     state = wait('state.json', lambda s: '签名无效' in s['status'] or 'Invalid signature' in s['status'])
     assert state['encoder'] and state['dubias'] and state['visible']
-    assert state['pending_probe'] == '安装抽检'
+    seeded = json.loads((DIST/OLD/MANIFEST).read_text())['release'].get('delta_only')
+    assert state['pending_probe'] == ('更新抽检' if seeded else '安装抽检')
     assert state['qt_only'] and state['offline_rates']
     click('english')
     wait('state.json', lambda s: s['language'] == 'en' and 'Invalid signature' in s['status'])
@@ -455,8 +484,10 @@ def exercise(recovery, server, missing_base):
         server.shutdown()
         recovery_matrix(expected_theme)
         return
-    full = package(NEW).name
-    attempts = [Channel.delta, full] if Channel.delta else [full]
+    primary = package(NEW).name
+    attempts = [Channel.delta] if Channel.delta else []
+    if not Channel.dedicated_only:
+        attempts.append(primary)
     for mode, failure in [('offline', 'Download failed'), ('bad_hash', 'SHA-256'), ('ok', '')]:
         Channel.mode = mode
         Channel.downloads.clear()
@@ -477,6 +508,24 @@ def exercise(recovery, server, missing_base):
         # 使用两代打包方式都会复用的离线词表，旧版专用文件本就应被淘汰。
         vocab, = (DEST/'app/context-runtime/encoding').iterdir()
         vocab.rename(ROOT/'held-vocabulary')
+    if missing_registration:
+        # 只改本轮临时安装的 Test 登记。缺少受保护清单时必须拒绝修复。
+        assert APP.endswith('-Test') and DEST.parent == ROOT.parents[1]
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, REG, 0, winreg.KEY_READ | winreg.KEY_SET_VALUE) as key:
+            assert Path(winreg.QueryValueEx(key, 'InstallLocation')[0]).resolve() == DEST
+            assert winreg.QueryValueEx(key, 'DisplayVersion')[0] == OLD
+            for field in ('InstallLocation', 'DisplayVersion'):
+                winreg.DeleteValue(key, field)
+        inventory = DEST/'app'/'.astra-files'
+        inventory.rename(ROOT/'held-inventory')
+        try:
+            result = subprocess.run([str(package(NEW)), '/S', '/UPDATE'], timeout=90)
+            assert result.returncode == 3 and process.poll() is None
+            assert 'code=3' in (ROOT/'last-install.ini').read_text()
+            assert 'InstallLocation' not in snapshot()[1]
+        finally:
+            (ROOT/'held-inventory').rename(inventory)
+        print('PASS refused missing inventory before stopping old client', flush=True)
     click('install')
     process.wait(timeout=120)
     instance = wait('instance.json', lambda s: s['version'] == NEW and s['pid'] != process.pid, 55)
@@ -486,6 +535,11 @@ def exercise(recovery, server, missing_base):
     print(f'PASS theme: forest -> {expected_theme}, previous preference file unchanged')
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER, REG) as key:
         assert winreg.QueryValueEx(key, 'DisplayVersion')[0] == NEW
+        assert Path(winreg.QueryValueEx(key, 'InstallLocation')[0]).resolve() == DEST
+    if missing_registration:
+        until(setup_finished)
+        assert 'code=0' in (ROOT/'last-install.ini').read_text()
+        print('PASS recovered missing registration from a verified running installation', flush=True)
     state = wait('state.json', lambda s: s.get('pid') == instance['pid'] and s.get('version') == NEW
                  and s['language'] == 'en' and not s['visible']
                  and (('No newer stable or beta' in s['status'] and s['beta']) if beta else 'Up to date' in s['status']))

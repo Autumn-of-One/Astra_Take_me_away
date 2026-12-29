@@ -10,13 +10,40 @@ from skins import DEFAULT_SKIN, SKINS, hud_theme, motion_cells, read_preferences
 
 
 class SkinTests(unittest.TestCase):
+    def test_new_full_panel_and_explicit_selections_across_upgrades(self):
+        from hud_model import DISPLAY_GROUPS, display_options
+        defaults = display_options()
+        self.assertEqual(set(DISPLAY_GROUPS['full']) - set(defaults['full']), {'fingerprint', 'speed'})
+        self.assertEqual((defaults['mini'], defaults['card'], defaults['limit']), ([], [], 0))
+        self.assertEqual(display_options({'rate_mode': 'total'})['full'], defaults['full'])
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'ui-settings.json'
+            for beta in (False, True):
+                for hidden in ([], ['cost'], ['fingerprint', 'quota', 'timing']):
+                    with self.subTest(beta=beta, hidden=hidden):
+                        path.write_text(json.dumps(dict(display=dict(full=hidden, limit=2), beta_updates=beta)))
+                        write_preferences(path, 'cosmos', False, False, beta_updates=not beta)
+                        saved = read_preferences(path)['display']
+                        self.assertEqual(saved['full'], hidden)
+                        self.assertEqual(saved['limit'], 2)
+
+    def test_global_theme_preserves_explicit_off_and_legacy_ui_choices(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/'ui-settings.json'
+            write_preferences(path,'forest',False,False,global_theme='off')
+            write_preferences(path,'cosmos',False,False,scale=1.25)
+            self.assertEqual(read_preferences(path)['global_theme'],'off')
+            path.write_text(json.dumps(dict(ocean_default_applied=True,skin='industrial',global_theme='unknown')))
+            self.assertEqual(read_preferences(path)['skin'],'industrial')
+            self.assertNotIn('global_theme',read_preferences(path))
+
     def test_preferences_survive_restart_and_ignore_untrusted_fields(self):
         with tempfile.TemporaryDirectory() as folder:
             p = Path(folder) / 'ui-settings.json'
             write_preferences(p, 'forest', True, False, pin=True, view_mode='compact', hover_opens_panel=True)
             self.assertEqual(
                 read_preferences(p),
-                dict(skin='forest', minimal=True, compact=False, pin=True, position=None, scale=1.0, view_mode='compact', hover_opens_panel=True),
+                dict(skin='forest', minimal=False, compact=False, pin=True, position=None, scale=1.0, view_mode='expanded', hover_opens_panel=True),
             )
             p.write_text(json.dumps(dict(skin='execute', minimal='false', compact=1, view_mode='bogus', token='ignored')))
             self.assertEqual(
@@ -57,8 +84,8 @@ class SkinTests(unittest.TestCase):
             prefs = read_preferences(path)
             self.assertEqual((prefs['view_mode'], prefs['skin']), ('expanded','ocean'))
             self.assertFalse(prefs['minimal'] or prefs['compact'] or prefs['pin'])
-            for mode in ('auto','compact','expanded','floating'):
-                write_preferences(path, 'transparent', mode in ('auto','floating'), mode=='compact', view_mode=mode)
+            for mode in ('auto','expanded','floating'):
+                write_preferences(path, 'transparent', mode in ('auto','floating'), False, view_mode=mode)
                 saved = read_preferences(path)
                 self.assertEqual((saved['view_mode'], saved['skin']), (mode, 'transparent'))
             path.write_text('{"minimal":true}')
@@ -144,7 +171,7 @@ class SkinTests(unittest.TestCase):
                 self.assertAlmostEqual((1+turtle_angle(left)/360)*count,filled)
 
     def test_steam_digit_transitions_and_dial_intervals(self):
-        from skin_industrial import DrumRollState,ROLL_SECONDS,needle_angle,readout_slots,drum_boxes
+        from skin_industrial import DrumRollState,ROLL_SECONDS,level_height,readout_slots,drum_boxes
         from PySide6.QtCore import QRectF
         state=DrumRollState()
         state.sync('42.2',1,True)
@@ -169,8 +196,9 @@ class SkinTests(unittest.TestCase):
         for text in ('6d20h','2h14m','12m 03s','98.6%','350ms','109轮'):
             self.assertEqual(''.join(ch for _,ch in readout_slots(text)),text.replace(' ',''))
         for ticks in (5,7):
-            self.assertAlmostEqual(needle_angle(100*(1-1/(ticks*6))),-360/(ticks*6))
-        self.assertEqual([needle_angle(p) for p in (100,75,50,25,0)],[0,-90,-180,-270,-360])
+            self.assertAlmostEqual(30-level_height(100*(1-1/(ticks*6))),30/(ticks*6))
+        self.assertEqual([level_height(p) for p in (100,75,50,25,0,None)], [30,22.5,15,7.5,0,0])
+        self.assertEqual(level_height(80, .5), 12)
 
     def test_steam_recorder_dulls_bright_pens_without_replacing_custom_hues(self):
         from PySide6.QtGui import QColor
@@ -322,7 +350,7 @@ class SkinTests(unittest.TestCase):
                 for token in ('fg', 'muted', 'accent'):
                     self.assertGreaterEqual(contrast(color,theme[token]),4.5,(color,token))
         for hidden in ((), ('context',), ('trend','timing'), ('cost',), ('quota',), ('quota','cost')):
-            layout = detail_layout(2,False,True,has_context=True,hidden=hidden,cost_inset=COST_INSET)
+            layout = detail_layout(2,False,True,has_context=True,hidden=hidden,cost_inset=COST_INSET,ant_height=20)
             middle, reef, sand = depth_stops(layout.height,layout,False)
             self.assertLessEqual(39,middle)
             self.assertLessEqual(middle,reef)
@@ -331,7 +359,8 @@ class SkinTests(unittest.TestCase):
                 self.assertEqual(sand + COST_INSET, layout.cost_title.top)
                 self.assertLess(sand, layout.amounts.top)
             else:
-                self.assertEqual(sand,layout.height-10)
+                self.assertEqual(sand + COST_INSET, layout.ant_footer.top)
+                self.assertGreaterEqual(layout.height - sand, 32)
 
     def test_sticker_contrast_on_every_card(self):
         from transparent import contrast
@@ -389,7 +418,14 @@ class SkinTests(unittest.TestCase):
             self.assertFalse(read_preferences(p)['pin'])
             self.assertEqual(read_preferences(p)['view_mode'], 'expanded')
             p.write_text('{"skin":"cream","minimal":false,"compact":true}')
-            self.assertEqual(read_preferences(p)['view_mode'], 'compact')
+            self.assertEqual(read_preferences(p)['view_mode'], 'expanded')
+            p.write_text(json.dumps(dict(view_mode='compact', minimal=True, compact=True,
+                                         display=dict(full=['trend'], limit=3))))
+            old = read_preferences(p)
+            self.assertEqual(old['view_mode'], 'expanded')
+            self.assertFalse(old['minimal'] or old['compact'])
+            self.assertEqual(old['display']['full'], ['trend'])
+            self.assertEqual(old['display']['limit'], 3)
             p.write_text('{"scale":true}')
             self.assertEqual(read_preferences(p)['scale'], 1.0)
 
@@ -479,6 +515,41 @@ class SkinTests(unittest.TestCase):
 
 
 class QtViewModeStateTests(unittest.TestCase):
+    def test_new_install_checks_only_fingerprint_and_speed_then_remembers_all(self):
+        import importlib.util
+        if not importlib.util.find_spec('PySide6'):
+            self.skipTest('PySide6 not installed')
+        from PySide6.QtCore import QEvent
+        from PySide6.QtWidgets import QApplication
+        from hud_qt import QtHUDWindow
+        from hud_model import DISPLAY_GROUPS
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for first in (True, False):
+                w = QtHUDWindow(home=root/'home', data=root/'data', start_services=False)
+                try:
+                    w.show_display_options()
+                    dialog = w.display_dialog
+                    buttons = {k: dialog.buttons['full', k] for k in DISPLAY_GROUPS['full']}
+                    selected = {k for k, button in buttons.items() if button.isChecked()}
+                    self.assertEqual(selected, {'fingerprint', 'speed'} if first else set(buttons))
+                    if first:
+                        for button in buttons.values():
+                            if not button.isChecked():
+                                button.click()
+                        self.assertEqual(w.display_options['full'], [])
+                    else:
+                        dialog.reset()
+                        self.assertEqual({k for k, b in buttons.items() if b.isChecked()}, {'fingerprint', 'speed'})
+                    dialog.accept()
+                finally:
+                    w.close()
+                    w.meter.db.close()
+                    w.deleteLater()
+                    app.sendPostedEvents(None, QEvent.DeferredDelete)
+
     def test_qt_view_modes_preserve_bound_chat_telemetry_and_display_options(self):
         import importlib.util
         if not importlib.util.find_spec('PySide6'):
@@ -498,7 +569,7 @@ class QtViewModeStateTests(unittest.TestCase):
                 w.rate = 42.2
                 w.display_options['wait_style'] = 'timer'
                 w.display_options['rate_mode'] = 'total'
-                for mode in ('compact', 'floating', 'auto', 'expanded'):
+                for mode in ('floating', 'auto', 'expanded'):
                     w.set_view_mode(mode)
                     self.assertEqual(w.view_mode, mode)
                     self.assertEqual(w.thread, 'retained-chat')

@@ -20,8 +20,8 @@ import publisher
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 HUD = ROOT/'hud'
-THEME_TEXTURES = ('steam-steel.jpg', 'steam-plates.jpg', 'steam-nameplate.jpg',
-                  'steam-chips.png', 'steam-grain.png', 'steam-rust.png', 'cosmos-walnut.png')
+THEME_ASSETS = ('steam-steel.jpg', 'steam-plates.jpg', 'steam-nameplate.jpg',
+                'steam-chips.png', 'steam-grain.png', 'steam-rust.png', 'sky_catalog.json.gz')
 sys.path.insert(0, str(HUD))
 import release
 from updates import canonical
@@ -74,7 +74,7 @@ def freeze(work, version, test, pub):
     src.mkdir(parents=True, exist_ok=True)
     for file in HUD.glob('*.py'):
         shutil.copy2(file, src)
-    for name in THEME_TEXTURES:
+    for name in THEME_ASSETS:
         shutil.copy2(HUD/name,src/name)
     channel = (HUD/'release.py').read_text(encoding='utf-8')
     if not test and release.BETA_VERSION.fullmatch(version):
@@ -109,7 +109,7 @@ def freeze(work, version, test, pub):
     app = work/'dist'/'AstraHUD'
     if any((app/'_internal'/name).exists() for name in ('_tkinter.pyd', '_tk_data', '_tcl_data')):
         raise RuntimeError('Unexpected Tcl/Tk dependencies in the Qt distribution')
-    for name in THEME_TEXTURES:
+    for name in THEME_ASSETS:
         shutil.copy2(src/name,app/'_internal'/name)
     shutil.copy2(capture, app/'_internal'/capture.name)
     # 只打包自测通过的计分资源，开发目录可能同时保留旧版对照环境。
@@ -217,21 +217,26 @@ def inventory(work, version):
     return {name: (digest, size) for digest, size, name in (line.split('\t') for line in lines[2:])}
 
 
-def build_delta(target, app, test, version, old):
-    before = inventory(target.parent/old/'work', old)
+def build_delta(target, app, test, version, baselines, output):
+    before = {d.name: inventory(d/'work', d.name) for d in baselines}
     after = inventory(target/'work', version)
-    output = target/release.delta_filename(old, version)
     with tempfile.TemporaryDirectory(dir=target/'work') as tmp:
         changed = Path(tmp)
-        # 路径只来自当前冻结目录，旧清单仅用来比较内容。
+        # 兼容包只带各基线变化文件的并集。所有来源都相同的文件必须由旧版提供。
+        reused = 0
         for file in app.rglob('*'):
             if file.is_file():
                 rel = file.relative_to(app)
-                if after[str(rel)] != before.get(str(rel)):
-                    (changed/rel).parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(file, changed/rel)
-        compile_setup(target/'work', changed, output, test, version, delta_from=old)
-    return {'from':old, **asset(output)}
+                if all(after[str(rel)] == files.get(str(rel)) for files in before.values()):
+                    reused += 1
+                    continue
+                (changed/rel).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(file, changed/rel)
+        if not reused:
+            raise ValueError('Cannot build a delta without reusable files')
+        compile_setup(target/'work', changed, output, test, version, delta_from=','.join(before))
+    print(output.name, 'reused', reused, 'changed', len(after)-reused, flush=True)
+    return asset(output)
 
 
 def main():
@@ -239,7 +244,7 @@ def main():
     channel = parser.add_mutually_exclusive_group()
     channel.add_argument('--test-version', help='Isolated loopback test installer only')
     channel.add_argument('--beta-version', help='Signed Beta prerelease, e.g. 1.3.1-beta.1')
-    parser.add_argument('--delta-from', help='Use this previous version instead of the latest local inventory')
+    parser.add_argument('--delta-from', action='append', help='Repeat for each source version. First is the legacy delta.')
     args = parser.parse_args()
     test = args.test_version is not None
     version = args.test_version if test else args.beta_version if args.beta_version is not None else release.VERSION
@@ -267,25 +272,53 @@ def main():
         raise RuntimeError('Prepare the vocabulary before building')
     root = Path(os.environ.get('ASTRA_TEST_DIST', HERE/'dist'/'test')) if test else HERE/'dist'/('beta' if beta else 'stable')
     target = root.resolve()/version
+    # 测试包只读测试目录。正式与内测共享应用 ID，可分别从两个频道选取基线。
+    sources = {}
+    defaults = []
+    for channel_name, pattern in [('stable', release.STABLE_VERSION), ('beta', release.BETA_VERSION)]:
+        folder = target.parent if test else HERE/'dist'/channel_name
+        if not folder.is_dir():
+            continue
+        for d in folder.iterdir():
+            if (pattern.fullmatch(d.name) and Version(d.name) < Version(version)
+                    and (d/'work/files.tsv').is_file() and (d/release.MANIFEST).is_file()):
+                sources[d.name] = d
+        matches = [v for v in sources if pattern.fullmatch(v)]
+        if matches:
+            defaults.append(max(matches, key=Version))
+    selected = list(dict.fromkeys(args.delta_from or defaults))
+    if any(old not in sources for old in selected):
+        parser.error('Expected earlier builds with manifests and work/files.tsv')
+    if beta and not selected:
+        parser.error('Beta requires at least one previous build for delta updates')
     work = target/'work'
     output = target/release.filename(version)
     app = freeze(work, version, test, public)
-    compile_setup(work, app, output, test, version)
-    item = dict(version=version, repo=release.REPOSITORY, **asset(output))
     if beta:
-        item['channel'] = release.BETA_BRANCH
-    pattern = release.BETA_VERSION if beta else release.STABLE_VERSION
-    older = [d.name for d in target.parent.iterdir() if pattern.fullmatch(d.name)
-             and Version(d.name) < Version(version) and (d/'work/files.tsv').is_file() and (d/release.MANIFEST).is_file()]
-    if args.delta_from and args.delta_from not in older:
-        parser.error('Expected an earlier build with manifest and work/files.tsv')
-    if older:
-        delta = build_delta(target, app, test, version, args.delta_from or max(older, key=Version))
-        if delta['size'] < item['size']:
-            item['delta'] = delta
+        # 旧客户端按标准文件名发现更新。该文件仍为增量，不能新装。
+        build_transaction(work, app, test, version)
+        primary = build_delta(target, app, test, version, [sources[v] for v in selected], output)
+    else:
+        compile_setup(work, app, output, test, version)
+        primary = asset(output)
+    item = dict(version=version, repo=release.REPOSITORY, **primary)
+    if beta:
+        item.update(channel=release.BETA_BRANCH, delta_only=True, compat_from=selected)
+    deltas = []
+    for old in selected:
+        path = target/release.delta_filename(old, version)
+        delta = {'from':old, **build_delta(target, app, test, version, [sources[old]], path)}
+        if beta or delta['size'] < item['size']:
+            deltas.append(delta)
             print(delta)
+    if deltas:
+        item['delta'] = deltas[0]
+        item['deltas'] = deltas
     signature = base64.b64encode(signer.sign(canonical(item))).decode('ascii')
-    (target/release.MANIFEST).write_text(json.dumps(dict(release=item, signature=signature), indent=2))
+    manifest = json.dumps(dict(release=item, signature=signature), indent=2).encode('ascii')
+    if len(manifest) > 16384:
+        parser.error('Too many sources for the 16 KiB update manifest')
+    (target/release.MANIFEST).write_bytes(manifest)
     print(output, item['sha256'])
 
 

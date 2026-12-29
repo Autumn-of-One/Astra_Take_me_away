@@ -376,10 +376,10 @@ class HUDModelTests(unittest.TestCase):
             self.assertEqual((layout.speed, layout.trend), (double.speed, double.trend))
             self.assertGreaterEqual(layout.cost_title.top, layout.quotas.bottom)
         self.assertLess(hidden.height, empty.height)
-        self.assertEqual(hud_dimensions('compact', 0, False), hud_dimensions('compact', 2, False))
 
     def test_view_mode_cycle_and_dimensions(self):
-        self.assertEqual(cycle_view_mode('auto'), 'compact')
+        self.assertEqual(cycle_view_mode('auto'), 'floating')
+        self.assertEqual(cycle_view_mode('floating'), 'expanded')
         self.assertEqual(cycle_view_mode('compact'), 'expanded')
         self.assertEqual(cycle_view_mode('expanded'), 'auto')
         self.assertEqual(hud_dimensions('pill', 2, False), (264, 42))
@@ -400,6 +400,8 @@ class QtHUDSmokeTests(unittest.TestCase):
             w = QtHUDWindow(home=root/'home', data=root/'data', start_services=False)
             try:
                 w.view_mode = 'expanded'
+                w.display_options['full'] = []  # 本例需要费用、额度和速度曲线同时参与排版。
+                w.cost_scope = 'session'  # 长说明在展开明细时完整展示。
                 w.sessions = [dict(id='chat', name='核对统计刷新过程中的状态栏以及费用估算完整显示的情况')]
                 w.thread = 'chat'
                 snap = w.hud_snapshot()
@@ -521,7 +523,7 @@ class QtHUDSmokeTests(unittest.TestCase):
 
                 for skin in ('obsidian', 'frosted', 'transparent', 'cream', 'forest'):
                     w.set_skin(skin)
-                    for mode in ('auto', 'compact', 'expanded'):
+                    for mode in ('auto', 'floating', 'expanded'):
                         w.set_view_mode(mode)
                         w._morph_anim.stop()
                         w._sync_size_immediate()

@@ -31,6 +31,8 @@ from widget_control import WidgetRequests, SHOW_PANEL
 ROOT = Path(os.environ['LOCALAPPDATA']) / release.APP_ID
 OPEN = release.APP_ID + '-settings'
 STOP = release.APP_ID + '-shutdown'
+PREVIEW = release.APP_ID + '-preview-cosmos'
+OCEAN_PREVIEW = release.APP_ID + '-preview-ocean'
 LAUNCHER = release.APP_ID + '-launcher'
 
 
@@ -120,9 +122,11 @@ def main():
     legacy_handoff(data)
     background = '--background' in sys.argv
     panel = '--panel' in sys.argv
+    preview = next((name for name in ('cosmos','ocean') if '--preview-'+name in sys.argv), None)
     if ipc.running():
         if not background:
-            ipc.send(SHOW_PANEL if panel else OPEN, lambda: None)
+            action = {'cosmos': PREVIEW, 'ocean': OCEAN_PREVIEW}.get(preview, SHOW_PANEL if panel else OPEN)
+            ipc.send(action, lambda: None)
         return 0
 
     from PySide6.QtCore import QSettings, QTimer
@@ -135,6 +139,7 @@ def main():
     from hud_qt import QtHUDWindow
     from update_panel import Settings, busy
     hud = QtHUDWindow(home=home, data=data)
+    hud.desktop_profile = profile
     if not hud.mutex:
         return 0
     hud.resident = True
@@ -150,15 +155,26 @@ def main():
             return
         QTimer.singleShot(0, hud, hud.close)
 
-    hud.open_requests.actions.update({OPEN: hud.show_settings, STOP: shutdown})
-    if panel:
+    hud.open_requests.actions.update({OPEN: hud.show_settings, STOP: shutdown,
+                                      PREVIEW: lambda: hud.set_global_view('cosmos'),
+                                      OCEAN_PREVIEW: lambda: hud.set_global_view('ocean')})
+    if preview:
+        hud.set_global_view(preview)
+    elif panel:
         hud.show_centered_panel()
     elif not background:
         hud.show_settings()
     receipt = dict(version=release.VERSION, pid=os.getpid(), theme=hud.skin, data=str(data),
                    exe=sys.executable, mode=hud.auto_probe.mode)
     write_json_atomic(ROOT/'instance.json', receipt)
+    # 回滚重启时保留尚未装上的新版，重试时由下载器重新验签、校验文件。
+    from packaging.version import Version
     for file in (ROOT/'updates').glob(f'{release.APP_ID}-*-windows-x64.exe'):
+        target = file.name.removeprefix(release.APP_ID+'-').removesuffix('-windows-x64.exe').split('-to-')[-1]
+        if not (release.STABLE_VERSION.fullmatch(target) or release.BETA_VERSION.fullmatch(target)):
+            continue
+        if Version(target) > Version(release.VERSION):
+            continue
         try:
             file.unlink()
         except OSError:

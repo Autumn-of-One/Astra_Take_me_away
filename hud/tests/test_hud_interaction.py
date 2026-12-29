@@ -34,6 +34,8 @@ class HUDInteractionTests(unittest.TestCase):
         self.addCleanup(self.w.meter.db.close)
         self.addCleanup(self.dispose_window)
         w = self.w
+        # 交互用例默认覆盖全部可选模块，新装默认值另用空资料目录验证。
+        w.display_options['full'] = []
         # Keep the synthetic monitor away from real screens so Windows cannot change the test window's DPI.
         host_height = 1104
         host_top = min(screen.geometry().top() for screen in self.app.screens()) - 2 * host_height
@@ -103,7 +105,7 @@ class HUDInteractionTests(unittest.TestCase):
         w = self.w
         w._init_demo_data()
         w.display_options['trend_color'] = '#9972ff'
-        for mode in ('expanded', 'compact', 'floating', 'auto'):
+        for mode in ('expanded', 'floating', 'auto'):
             w.set_view_mode(mode)
             w.panel_open = False
             if mode == 'auto':
@@ -130,7 +132,7 @@ class HUDInteractionTests(unittest.TestCase):
                         for key in ('clock-0','quota-0'):
                             expected[key]=reference[key].translated(0,22)
                     if skin=='cosmos':
-                        expected['clock-0'] = reference['clock-0'].translated(0,19)
+                        expected['clock-0'] = reference['clock-0'].translated(0,19).adjusted(-7,-7,7,7)
                         expected['quota-0'] = reference['quota-0'].adjusted(0,0,0,44)
                     self.assertEqual(targets, expected)
                 if mode != 'auto' and skin != 'transparent':
@@ -281,7 +283,7 @@ class HUDInteractionTests(unittest.TestCase):
         w.set_skin('cosmos')
         w._apply_demo_state('calibrated')
         with patch('skin_scene.motion_allowed',return_value=True):
-            for view in ('expanded','compact','floating'):
+            for view in ('expanded','floating'):
                 w.set_view_mode(view)
                 w.panel_open = False
                 w.draw()
@@ -300,7 +302,51 @@ class HUDInteractionTests(unittest.TestCase):
             self.assertIsNone(w._scene.next_meteor)
             self.assertFalse(w._activity_timer.isActive())
 
-    def test_cosmos_comet_has_no_sample_dots_and_preserves_gaps(self):
+    def test_cosmos_modules_leave_sky_visible_except_hover_and_warning(self):
+        from PySide6.QtCore import QRectF
+        from PySide6.QtGui import QColor
+        import skin_art
+        import skin_cosmos as cosmos
+        from skins import hud_theme
+        theme = hud_theme('cosmos')
+        sky = QImage(320, 70, QImage.Format_ARGB32_Premultiplied)
+        sky.fill(QColor(theme['surface']))
+        with QPainter(sky) as p:
+            cosmos.night_sky(p, 320, 70)
+        box = QRectF(8, 8, 304, 54)
+        image = sky.copy()
+        with QPainter(image) as p:
+            for slot in range(4):
+                skin_art.tile(p, box, theme, QColor(theme['tile']), slot=slot)
+            cosmos.comet_plot(p, [], box, theme['green'], theme, 0, False, None)
+        self.assertEqual(image, sky)
+        for ticks in (5, 7):
+            image = sky.copy()
+            with QPainter(image) as p:
+                cosmos.constellation_bar(p, box, 58, ticks, 'normal', theme)
+            self.assertEqual(image.copy(9, 8, 302, 3), sky.copy(9, 8, 302, 3))
+            self.assertEqual(image.copy(10, 15, 30, 23), sky.copy(10, 15, 30, 23))
+            self.assertNotEqual(image, sky)
+        for warning in (False, True):
+            image = sky.copy()
+            ink = QColor(theme['danger'] if warning else theme['accent'])
+            fill = QColor(ink) if warning else QColor(theme['tile'])
+            if warning:
+                fill.setAlpha(46)
+            with QPainter(image) as p:
+                skin_art.tile(p, box, theme, fill, ink)
+            # 深蓝背景叠加半透明警示后仍含蓝色，比较叠加前后的色差。
+            before, after = sky.pixelColor(160, 35), image.pixelColor(160, 35)
+            red_gain = after.red() - before.red()
+            blue_gain = after.blue() - before.blue()
+            if warning:
+                self.assertGreater(red_gain, blue_gain)
+                self.assertNotEqual(image.pixelColor(8, 35), sky.pixelColor(8, 35))
+            else:
+                self.assertGreater(blue_gain, red_gain)
+                self.assertEqual(image.pixelColor(8, 35), sky.pixelColor(8, 35))
+
+    def test_cosmos_comet_bridges_missing_turns_without_inventing_dots(self):
         from PySide6.QtGui import QColor
         from PySide6.QtCore import QRectF
         from skin_cosmos import comet_plot
@@ -325,7 +371,9 @@ class HUDInteractionTests(unittest.TestCase):
         on_head = plot([[0,1,2,3,4]],True,4)
         self.assertEqual(full.pixelColor(121,11),on_head.pixelColor(121,11))
         gap = plot([[0,1],[3,4]])
-        self.assertEqual(gap.pixelColor(80,15),QColor(t['tile']))
+        self.assertEqual(gap,plot([[0,1,3,4]]))
+        self.assertEqual(gap,plot([[0,1],[3,4]],True,2))
+        self.assertNotEqual(gap.pixelColor(80,15),QColor(t['tile']))
         self.assertNotEqual(gap.pixelColor(150,15),QColor(t['tile']))
         self.assertNotEqual(plot([[1]]).pixelColor(45,15),QColor(t['tile']))
 
@@ -338,13 +386,28 @@ class HUDInteractionTests(unittest.TestCase):
             self.assertGreater(interrupted.pixelColor(x - 18, 13).green(), empty.pixelColor(x - 18, 13).green() + 10)
             self.assertEqual(interrupted.pixelColor(x + 35, 15), empty.pixelColor(x + 35, 15))
 
-        # 缺口之后只有一个有效点时仅显示星头，不跨过空白补线。
+        # 缺口后只恢复一个有效点，也有完整彗尾，末尾缺测仍留空。
         resumed = plot([[0, 1], [3]])
         self.assertEqual(resumed.pixelColor(115, 15), full.pixelColor(150, 15))
-        self.assertEqual(resumed.pixelColor(80, 15), empty.pixelColor(80, 15))
+        self.assertEqual(resumed, plot([[0, 1, 3]]))
+        self.assertNotEqual(resumed.pixelColor(80, 15), empty.pixelColor(80, 15))
+        self.assertEqual(resumed.pixelColor(150, 15), empty.pixelColor(150, 15))
 
     def test_cosmos_atlas_uses_real_usage_and_stable_engraving(self):
         import skin_cosmos as cosmos
+        from PySide6.QtCore import QRectF
+        from skins import hud_theme
+        # 空余区只画星点。常态与临界用量均无上下边线、两端卷饰。
+        track = QRectF(10, 8, 280, 14)
+        for fraction in (0.199, 0.95, 1):
+            image = QImage(300, 30, QImage.Format_ARGB32_Premultiplied)
+            image.fill(Qt.transparent)
+            with QPainter(image) as p:
+                cosmos.atlas_void(p, track)
+                cosmos.spectrum_bar(p, track, fraction, hud_theme('cosmos'))
+            self.assertTrue(all(image.pixelColor(150, y).alpha() == 0 for y in (8, 9, 21, 22)))
+            self.assertTrue(all(image.pixelColor(x, 15).alpha() == 0 for x in (7, 293)))
+            self.assertGreater(image.pixelColor(150, 15).alpha(), 0)
         w = self.w
         w._init_demo_data()
         w.set_skin('cosmos')
@@ -370,6 +433,33 @@ class HUDInteractionTests(unittest.TestCase):
         cosmos.atlas_band.cache_clear()
         self.assertEqual(first,cosmos.atlas_band(112.5,13.5,'#347f79',0).toImage())
 
+    def test_cosmos_stat_digits_cover_expanded_sections_and_respect_switch(self):
+        import skin_cosmos as cosmos
+        w = self.w
+        w._init_demo_data()
+        w.set_skin('cosmos')
+        w.set_view_mode('expanded')
+        w.cost.update(turn='$10.67', session='$1,755.37')
+        w.performance['context_window'].update(used=186048, free=72352, percent=72)
+        w.display_options['cosmos_motion'] = False
+        with patch.object(cosmos, 'draw_stat', wraps=cosmos.draw_stat) as draw:
+            w.draw()
+            self.finish_animation()
+            w.grab()
+            texts = [call.args[3] for call in draw.call_args_list]
+            for value in ('79.6%', '6', '18.4s', '72.0%', '5 小时额度', '7 天额度'):
+                self.assertIn(value, texts)
+            for value in ('186.0K', '$10.67', '$1,755.37'):
+                self.assertTrue(any(value in text for text in texts), value)
+            for quota in w._paint_snapshot['quotas']:
+                self.assertIn(quota['clock_text'], texts)
+            self.assertFalse(any('GPT-' in text for text in texts))
+            draw.reset_mock()
+            w.display_options['constellation_digits'] = False
+            w.draw()
+            w.grab()
+            draw.assert_not_called()
+
     def test_cosmos_dials_hits_spectrum_and_lunar_prices(self):
         w=self.w
         w._init_demo_data()
@@ -392,6 +482,11 @@ class HUDInteractionTests(unittest.TestCase):
             self.assertEqual(bars,{k:rect.width() for rect,k,_ in w._hit_regions if k.startswith('context-bar-')})
             rects = {key:rect for rect,key,_ in w._hit_regions}
             self.assertEqual(rects['clock-1'].y()-rects['clock-0'].y(),82)
+            for i in (0,1):
+                clock = rects[f'clock-{i}']
+                self.assertEqual((clock.width(), clock.height()), (52, 52))
+                self.assertLess(clock.right(), rects[f'quota-{i}'].left())
+                self.assertEqual(w._hit_test(clock.center()+QPointF(23,0))[0], f'clock-{i}')
             self.assertLess(rects['quota-0'].bottom(),rects['quota-1'].top())
             self.assertEqual(rects['cost-turn'].top(),rects['anttrail'].top()+19)
             self.assertEqual(rects['cost-turn'].top(),rects['cost-session'].top())
@@ -464,7 +559,7 @@ class HUDInteractionTests(unittest.TestCase):
         w._toast_until = 0
         snap = w.hud_snapshot()
         with patch('skin_scene.motion_allowed',return_value=True), patch.object(w,'hud_snapshot',return_value=snap):
-            for mode in ('expanded','compact','floating'):
+            for mode in ('expanded','floating'):
                 w.set_view_mode(mode)
                 w.panel_open = False
                 for first, tool in ((True,False), (False,True), (False,False)):
@@ -483,6 +578,26 @@ class HUDInteractionTests(unittest.TestCase):
             w.display_options['ocean_motion'] = False
             w.grab()
             self.assertFalse(w._activity_timer.isActive())
+
+    def test_ocean_shallow_background_and_single_shell_fill(self):
+        from PySide6.QtCore import QRectF
+        from PySide6.QtGui import QColor
+        from skins import hud_theme
+        from skin_ocean import chip, shell
+        from transparent import contrast
+        theme = hud_theme('ocean')
+        image = QImage(348, 235, QImage.Format_ARGB32)
+        image.fill(Qt.transparent)
+        with QPainter(image) as p:
+            shell(p, 348, 235, theme, False, False, (192,192,197))
+        for y in range(135, 191, 5):
+            bg = image.pixelColor(265, y).name()
+            self.assertGreaterEqual(contrast(theme['fg'],bg), 4.5)
+            self.assertGreaterEqual(contrast(theme['quota_text']['abundant'],bg), 4.5)
+        image.fill(Qt.transparent)
+        with QPainter(image) as p:
+            chip(p, QRectF(0, 0, 92, 19), QColor(10, 120, 90, 128), True)
+        self.assertEqual(max(image.pixelColor(x,y).alpha() for x in range(92) for y in range(19)),128)
 
     def test_ocean_lamp_is_on_the_result_side_and_retains_status_colors(self):
         from skin_ocean import angler
@@ -621,7 +736,7 @@ class HUDInteractionTests(unittest.TestCase):
         snap['turn'].update(first_wait=True,wait_text='1.7s',dragon='think',tool_active=False,output_state='')
         snap['composer']=('1.7s','',False)
         with patch('skin_scene.motion_allowed',return_value=True), patch.object(w,'hud_snapshot',return_value=snap):
-            for mode in ('expanded','compact','floating','auto'):
+            for mode in ('expanded','floating','auto'):
                 w.set_view_mode(mode)
                 w.panel_open=False
                 if mode=='auto':
@@ -720,6 +835,24 @@ class HUDInteractionTests(unittest.TestCase):
             w._apply_demo_state('running')
             w.grab()
             self.assertFalse(w._activity_timer.isActive())
+
+    def test_steam_movement_is_clipped_and_has_independent_rotors(self):
+        import skin_industrial as steam
+        def image_at(angle):
+            image = QImage(240, 208, QImage.Format_ARGB32_Premultiplied)
+            image.fill(Qt.transparent)
+            with QPainter(image) as p:
+                p.scale(4,4)
+                p.setRenderHint(QPainter.Antialiasing)
+                steam.movement(p, QPointF(4,4), angle)
+            return image
+        first, second = image_at(0), image_at(12)
+        self.assertEqual(first.pixelColor(12,12).alpha(),0)
+        self.assertEqual(first, image_at(0))
+        for x,y in ((13,13),(33,13),(33,31)):
+            cx, cy = (x+4)*4, (y+4)*4
+            self.assertEqual(first.pixelColor(cx,cy), second.pixelColor(cx,cy))
+            self.assertNotEqual(first.copy(cx-24,cy-24,48,48),second.copy(cx-24,cy-24,48,48))
 
     def test_steam_raised_labels_have_bold_faces_and_lit_upper_edges(self):
         from PySide6.QtGui import QColor,QFont
@@ -838,6 +971,32 @@ class HUDInteractionTests(unittest.TestCase):
             w.grab()
             self.assertFalse(w._activity_timer.isActive())
 
+    def test_forest_digits_share_highlights_and_two_moss_rows(self):
+        from forest_sprites import DIGITS
+        for ch in '0123456789':
+            rows = DIGITS[ch]
+            self.assertEqual(len(rows), 12)
+            for row, shade in zip(rows[1:11], 'LGGGGGggMm'):
+                self.assertEqual(set(row) - {'.', 'K'}, {shade}, ch)
+
+    def test_forest_settings_scroll_only_when_required(self):
+        w = self.w
+        w.set_skin('forest')
+        w.show_display_options()
+        self.app.processEvents()
+        d = w.display_dialog
+        bar = d.scroll.verticalScrollBar()
+        self.assertFalse(hasattr(d, '_forest_trim'))
+        self.assertEqual(d.scroll.verticalScrollBarPolicy(), Qt.ScrollBarAsNeeded)
+        d.resize(d.width(), d.sizeHint().height()+80)
+        self.app.processEvents()
+        self.assertFalse(bar.isVisible())
+        d.resize(d.width(), 230)
+        self.app.processEvents()
+        self.assertTrue(bar.isVisible())
+        self.assertLessEqual(bar.width(), 6)
+        d.accept()
+
     def test_forest_pill_keeps_pixel_digits_with_all_fields(self):
         w=self.w
         w._init_demo_data()
@@ -846,10 +1005,24 @@ class HUDInteractionTests(unittest.TestCase):
         w.panel_open=False
         w.draw()
         self.finish_animation()
-        with patch.object(w,'_draw_pixel_number',wraps=w._draw_pixel_number) as digits:
+        labels = []
+        class Capture(QPainter):
+            def drawText(self, *args):
+                labels.append(args[-1])
+                return super().drawText(*args)
+        with patch.object(w,'_draw_pixel_number',wraps=w._draw_pixel_number) as digits, patch('hud_qt.QPainter', Capture):
             w.grab()
             self.assertTrue(digits.called)
             self.assertEqual(digits.call_args.args[3],'42.2')
+        self.assertIn('tok/S', labels)
+        self.assertNotIn('t/s', labels)
+        from PySide6.QtGui import QColor
+        image = QImage(16, 16, QImage.Format_ARGB32)
+        image.fill(Qt.transparent)
+        with QPainter(image) as p:
+            p.setRenderHint(QPainter.Antialiasing)
+            w._draw_pixel_number(p, 0, 0, '4', 2, '#6ef087')
+        self.assertTrue(all(image.pixelColor(x,6)==QColor('#6ef087') for x in range(10)))
 
     def test_forest_character_states_and_number_alignment(self):
         from PySide6.QtCore import QRectF
@@ -915,11 +1088,10 @@ class HUDInteractionTests(unittest.TestCase):
             w.set_language(language)
             def pick():
                 menu = self.app.activePopupWidget()
-                sub = next((a.menu() for a in menu.actions() if a.text()==title),None)
-                if sub:
-                    choice = next((a for a in sub.actions() if a.text()==name), None)
-                    if choice:
-                        choice.trigger()
+                parent = next(a.menu() for a in menu.actions() if a.text()==title)
+                sub = next(a.menu() for a in parent.actions() if a.text()==w.ui('UI 界面主题'))
+                choice = next(a for a in sub.actions() if a.text()==name)
+                choice.trigger()
                 menu.close()
             QTimer.singleShot(0, pick)
             w._show_context_menu(w.geometry().center())
@@ -938,6 +1110,42 @@ class HUDInteractionTests(unittest.TestCase):
                 self.mouse(QEvent.MouseMove, self.hit(action))
                 self.assertEqual(w._hover_target, action)
                 self.assertFalse(w.grab().isNull())
+
+    def test_all_themes_connect_across_missing_turns_without_extra_readings(self):
+        from PySide6.QtCore import QRectF
+        from skins import SKINS
+        w = self.w
+
+        def render(rates):
+            samples = [dict(valid=v is not None, rate=v, number=i+11) for i, v in enumerate(rates)]
+            image = QImage(320, 84, QImage.Format_ARGB32_Premultiplied)
+            image.fill(Qt.transparent)
+            w._hit_regions.clear()
+            with QPainter(image) as p:
+                p.setRenderHint(QPainter.Antialiasing)
+                w._paint_trend(p, QRectF(image.rect()), samples, w._active_theme(), show_latest=True)
+            return image
+
+        for skin in SKINS:
+            with self.subTest(skin=skin):
+                w.set_skin(skin)
+                w._hover_target = None
+                empty = render([None] * 10)
+                # 两个缺口，含连续两轮缺测，最后一轮也中断。平直曲线应穿过每个缺口。
+                rates = [51, 51, None, 51, 51, None, None, 51, 51, None]
+                image = render(rates)
+                hits = {key: (box, tip) for box, key, tip in w._hit_regions}
+                self.assertEqual(len(hits), len(rates))
+                for i in (2, 5, 6):
+                    box, tip = hits[f'trend-{i}']
+                    self.assertIn(f'#{i+11}', tip)
+                    self.assertIn('记录不完整', tip)
+                    self.assertNotIn('tok/s', tip)
+                    x = round(box.center().x())
+                    # 平直读数落在 y=50..56，避开赛博主题上下两条参考线。
+                    self.assertNotEqual(image.copy(x-3, 47, 6, 11), empty.copy(x-3, 47, 6, 11))
+                self.assertIn('51.0 tok/s', hits['trend-3'][1])
+                self.assertIn('记录不完整', hits['trend-9'][1])
 
     def test_trend_effect_follows_last_valid_point_across_interruptions(self):
         from PySide6.QtCore import QRectF
@@ -1023,12 +1231,11 @@ class HUDInteractionTests(unittest.TestCase):
     def test_panel_background_blocks_text_when_blur_is_unavailable(self):
         w = self.w
         with patch('hud_qt.apply_acrylic', return_value=False):
-            for mode in ('expanded', 'compact'):
-                w.set_view_mode(mode)
-                self.finish_animation()
-                for skin in ('transparent', 'obsidian', 'frosted'):
-                    w.set_skin(skin)
-                    self.assertEqual(w._active_theme()['surface_alpha'], 255, (mode, skin))
+            w.set_view_mode('expanded')
+            self.finish_animation()
+            for skin in ('transparent', 'obsidian', 'frosted'):
+                w.set_skin(skin)
+                self.assertEqual(w._active_theme()['surface_alpha'], 255, skin)
             w.set_view_mode('floating')
             self.finish_animation()
             w.set_skin('transparent')
@@ -1110,6 +1317,8 @@ class HUDInteractionTests(unittest.TestCase):
         self.choose_swatch(dialog, 'trend_color', '#26bd76')
         self.assertTrue(contains('#26bd76'))
         dialog.reset()
+        self.assertFalse(dialog.buttons['full', 'trend'].isChecked())
+        QTest.mouseClick(dialog.buttons['full', 'trend'], Qt.LeftButton)
         self.assertTrue(contains('#6ef087'))
         self.assertNotIn('trend_color', w.display_options)
         self.assertEqual(dialog.color_buttons['trend_color'].toolTip(), w._active_theme()['green'].upper())
@@ -1168,7 +1377,7 @@ class HUDInteractionTests(unittest.TestCase):
                 base+seconds,timezone.utc).isoformat()))
         send('event_msg',dict(type='task_started',turn_id='first'),0)
         w.accept_tail(tail)
-        for mode in ('expanded','compact','floating','auto'):
+        for mode in ('expanded','floating','auto'):
             w.set_view_mode(mode)
             w.panel_open=False
             if mode=='auto':
@@ -1267,7 +1476,7 @@ class HUDInteractionTests(unittest.TestCase):
         frame = dict(hwnd=101, reply_size=[12, 80])
         w._observe_reply(frame)
         self.assertEqual(w.hud_snapshot()['turn']['output_state'], 'hold')
-        for i, mode in enumerate(('expanded', 'compact', 'floating', 'auto')):
+        for i, mode in enumerate(('expanded', 'floating', 'auto')):
             w.set_view_mode(mode)
             w.panel_open = False
             if mode == 'auto':
@@ -1414,7 +1623,7 @@ class HUDInteractionTests(unittest.TestCase):
         w._apply_demo_state('running')
         w.rate = 63.9
         w.set_skin('transparent')
-        for mode in ('expanded', 'compact', 'floating'):
+        for mode in ('expanded', 'floating'):
             w.set_view_mode(mode)
             w.panel_open = False
             self.finish_animation()
@@ -1446,37 +1655,34 @@ class HUDInteractionTests(unittest.TestCase):
         w._apply_demo_state('running')
         for lang in ('zh', 'en'):
             w.set_language(lang)
-            for mode in ('expanded', 'compact'):
-                w.set_view_mode(mode)
-                self.finish_animation()
-                frames = []
-                for status, count, latency in [('生成中',0,3500),('等待用量',0,100000),
-                                               ('工具执行中 ×12',12,900),('已校准',0,4000)]:
-                    snap = w.hud_snapshot()
-                    snap['header']['status_label'] = w.ui(status)
-                    snap['turn']['tool_active'] = bool(count)
-                    snap['turn']['timing'].update(ttft_ms=latency,tool_count=count,approximate=True,
-                                                  tool_names=['exec'],tool_elapsed_ms=500)
-                    snap['cost']['speed_mode'] = dict(tier='fast', included='',payg='2') if count else None
-                    calls = []
-                    class Capture(QPainter):
-                        def drawText(self, *args):
-                            if args[-1].startswith(w.ui(status)):
-                                calls.append(args[0].getRect())
-                            return super().drawText(*args)
-                    with patch.object(w,'hud_snapshot',return_value=snap), patch('hud_qt.QPainter', Capture):
-                        w.draw()
-                        w.grab()
-                    self.assertTrue(calls, status)
-                    boxes = {action: rect.getRect() for rect,action,_ in w._hit_regions
-                             if action in ('speed-mode','latency','rate-info')}
-                    if mode == 'expanded':
-                        # 未知速度档不显示标签，其余列不受标签有无影响。
-                        self.assertEqual(set(boxes), {'latency','rate-info'} | ({'speed-mode'} if count else set()))
-                    boxes.pop('speed-mode', None)
-                    frames.append((calls[-1],boxes))
-                self.assertTrue(all(frame == frames[0] for frame in frames),frames)
-
+            w.set_view_mode('expanded')
+            self.finish_animation()
+            frames = []
+            for status, count, latency in [('生成中',0,3500),('等待用量',0,100000),
+                                           ('工具执行中 ×12',12,900),('已校准',0,4000)]:
+                snap = w.hud_snapshot()
+                snap['header']['status_label'] = w.ui(status)
+                snap['turn']['tool_active'] = bool(count)
+                snap['turn']['timing'].update(ttft_ms=latency,tool_count=count,approximate=True,
+                                              tool_names=['exec'],tool_elapsed_ms=500)
+                snap['cost']['speed_mode'] = dict(tier='fast', included='',payg='2') if count else None
+                calls = []
+                class Capture(QPainter):
+                    def drawText(self, *args):
+                        if args[-1].startswith(w.ui(status)):
+                            calls.append(args[0].getRect())
+                        return super().drawText(*args)
+                with patch.object(w,'hud_snapshot',return_value=snap), patch('hud_qt.QPainter', Capture):
+                    w.draw()
+                    w.grab()
+                self.assertTrue(calls, status)
+                boxes = {action: rect.getRect() for rect,action,_ in w._hit_regions
+                         if action in ('speed-mode','latency','rate-info')}
+                # 未知速度档不显示标签，其余列不受标签有无影响。
+                self.assertEqual(set(boxes), {'latency','rate-info'} | ({'speed-mode'} if count else set()))
+                boxes.pop('speed-mode', None)
+                frames.append((calls[-1],boxes))
+            self.assertTrue(all(frame == frames[0] for frame in frames),frames)
     def test_wrench_repaints_only_its_box_and_stops_on_resume(self):
         w = self.w
         w.set_skin('obsidian')
@@ -1487,7 +1693,7 @@ class HUDInteractionTests(unittest.TestCase):
         timing.update(tool_count=2, tool_names=['exec'], tool_elapsed_ms=6000, tool_wait=True,
                       elapsed_ms=10000, model_ms=4000, tool_ms=6000)
         w.select_rate()
-        for view in ('expanded','compact','floating'):
+        for view in ('expanded','floating'):
             w.set_view_mode(view)
             w.panel_open=False
             w.draw()
@@ -1508,7 +1714,7 @@ class HUDInteractionTests(unittest.TestCase):
         self.assertFalse(w._activity_timer.isActive())
         self.assertIsNone(w._activity_box)
 
-    def test_all_quota_dials_empty_left_of_twelve_first(self):
+    def test_quota_clocks_drain_from_top_or_left_of_twelve(self):
         from PySide6.QtCore import QRectF
         from PySide6.QtGui import QColor
         import skin_art, skin_ocean, skin_cosmos
@@ -1529,13 +1735,12 @@ class HUDInteractionTests(unittest.TestCase):
                         else:
                             skin_art.dial(p,box,75,ticks,theme)
                     if key=='industrial':
-                        # At 75% remaining only a red needle at nine o'clock marks the elapsed quarter.
-                        from skin_industrial import NEEDLE
-                        red=QColor(NEEDLE)
-                        self.assertGreater(sum(image.pixelColor(x,y)==red for x in range(39,79)
-                                               for y in range(140,172)),35)
-                        self.assertFalse(any(image.pixelColor(x,y)==QColor('#30bd79')
-                                             for x in range(38,275,3) for y in range(38,275,3)))
+                        from skin_industrial import LEVEL
+                        # 剩余 75% 时上方空出四分之一，读数槽不被刻度柱覆盖。
+                        liquid = [y for y in range(320) if image.pixelColor(66,y) == QColor(LEVEL)]
+                        self.assertAlmostEqual(len(liquid), (30*.75-.85)*6, delta=2)
+                        self.assertAlmostEqual(max(liquid), 41*6-1, delta=1)
+                        self.assertFalse(any(image.pixelColor(156,y)==QColor(LEVEL) for y in range(320)))
                         continue
                     green = QColor(theme.get('quota_ring', theme.get('tide_ring', theme['green'])))
                     def green_pixels(start):
@@ -1940,7 +2145,7 @@ class HUDInteractionTests(unittest.TestCase):
                                          event(now-10,week)+'{bad}\n', encoding='utf8')
         def refresh_from_menu():
             menu = self.app.activePopupWidget()
-            next(a for a in menu.actions() if a.text() == '刷新额度').trigger()
+            next(a for a in menu.actions() if a.text() == '刷新对话与额度').trigger()
             menu.close()
 
         QTimer.singleShot(0, refresh_from_menu)
@@ -2028,18 +2233,16 @@ class HUDInteractionTests(unittest.TestCase):
                 return super().drawText(*args)
 
         with patch.object(w, 'hud_snapshot', return_value=snap):
-            for mode in ('expanded', 'compact'):
-                w.set_view_mode(mode)
-                w._toast_text = ''  # 切换视图的提示会临时占用标题位置
-                w._morph_anim.stop()
-                w._sync_size_immediate(snap)
-                texts.clear()
-                with patch('hud_qt.QPainter', TextPainter):
-                    w.grab()
-                self.assertIn('Astra-Take-me-away', texts)
-                self.assertNotIn('hidden-model', ''.join(texts))
-                self.assertNotIn('hidden-chat', ''.join(texts))
-
+            w.set_view_mode('expanded')
+            w._toast_text = ''  # 切换视图的提示会临时占用标题位置
+            w._morph_anim.stop()
+            w._sync_size_immediate(snap)
+            texts.clear()
+            with patch('hud_qt.QPainter', TextPainter):
+                w.grab()
+            self.assertIn('Astra-Take-me-away', texts)
+            self.assertNotIn('hidden-model', ''.join(texts))
+            self.assertNotIn('hidden-chat', ''.join(texts))
     def test_view_notice_keeps_version_button_and_cost_rows_in_place(self):
         w = self.w
         self.expand()
@@ -2080,21 +2283,19 @@ class HUDInteractionTests(unittest.TestCase):
     def test_small_card_pulse_preserves_hits_and_skips_full_repaint(self):
         w = self.w
         w.set_skin('obsidian')
-        for mode, painter in [('compact', '_paint_compact'), ('floating', '_paint_pill')]:
-            w.set_view_mode(mode)
-            self.finish_animation()
-            w._toast_text = ''
-            w.draw()
-            w.repaint()
-            regions = list(w._hit_regions)
-            self.assertTrue(regions)
-            with patch.object(w, painter, wraps=getattr(w, painter)) as paint, \
-                    patch.object(w, '_draw_status_dot', wraps=w._draw_status_dot) as dot:
-                w.repaint(w._pulse_rect())
-                dot.assert_called_once()
-                paint.assert_not_called()
-            self.assertEqual(w._hit_regions, regions)
-
+        w.set_view_mode('floating')
+        self.finish_animation()
+        w._toast_text = ''
+        w.draw()
+        w.repaint()
+        regions = list(w._hit_regions)
+        self.assertTrue(regions)
+        with patch.object(w, '_paint_pill', wraps=w._paint_pill) as paint, \
+                patch.object(w, '_draw_status_dot', wraps=w._draw_status_dot) as dot:
+            w.repaint(w._pulse_rect())
+            dot.assert_called_once()
+            paint.assert_not_called()
+        self.assertEqual(w._hit_regions, regions)
     def test_passive_duplicate_frame_skips_layout_but_manual_draw_does_not(self):
         w = self.w
         w._init_demo_data()
@@ -2435,7 +2636,7 @@ class HUDInteractionTests(unittest.TestCase):
             w.poll_logs_once()
             drain()
             self.assertEqual(w.total, 250)
-            w.set_view_mode('compact')
+            w.set_view_mode('floating')
             w.display_options['full'] = ['context']
             self.expand()
             drain()
@@ -2587,18 +2788,80 @@ class HUDInteractionTests(unittest.TestCase):
             w.draw()
             self.finish_animation()
             w.grab()
-            wrapped = w._expanded_parts(w._paint_snapshot)[0]
-            self.assertEqual(wrapped.cost_title.bottom, wrapped.amounts.top)
-            self.assertEqual(wrapped.height-layout.height,19)
+            longer = w._expanded_parts(w._paint_snapshot)[0]
+            self.assertEqual(longer.height, layout.height)
+            self.assertEqual(longer.amounts, layout.amounts)
             rects = {key:rect for rect,key,_ in w._hit_regions}
-            self.assertLess(rects['anttrail'].bottom(), rects['cost-session'].top())
-            self.assertEqual(layout.quotas,wrapped.quotas)
+            self.assertLess(rects['cost-session'].right(), rects['anttrail'].left())
+            self.assertEqual(layout.quotas, longer.quotas)
         w.set_skin('forest')
         w.cost.update(turn='$15.68',session='$394.03')
         w.draw()
         self.finish_animation()
         unchanged = w._expanded_parts(w._paint_snapshot)[0]
         self.assertEqual(unchanged.cost_title.bottom, unchanged.amounts.top)
+
+    def test_theme_scenery_survives_hidden_cost_and_height_limit(self):
+        import skin_industrial as steam
+        w = self.w
+        w._init_demo_data()
+        w.set_view_mode('expanded')
+        w.set_scale(1.25)
+        with patch('skin_scene.motion_allowed', return_value=False):
+            for skin in ('ocean', 'forest', 'cosmos', 'industrial'):
+                w.set_skin(skin)
+                for without_quota in (False, True):
+                    hidden = ['quota'] if without_quota else []
+                    for hide, limit in ((False, 0), (True, 0), (False, 5 if without_quota else 6)):
+                        with self.subTest(skin=skin, hidden=hidden, hide=hide, limit=limit):
+                            w.display_options.update(full=hidden + (['cost'] if hide else []), limit=limit)
+                            with patch.object(steam, 'steel_texture', wraps=steam.steel_texture) as textures:
+                                w.draw()
+                                self.finish_animation()
+                                w.grab()
+                            layout = w._expanded_parts(w._paint_snapshot)[0]
+                            keys = [key for _, key, _ in w._hit_regions]
+                            self.assertEqual('cost-turn' in keys, not (hide or limit))
+                            self.assertEqual(keys.count('anttrail'), 1)
+                            if not hide and not limit:
+                                normal_height = layout.height
+                            elif hide:
+                                self.assertEqual(layout.height, normal_height)
+                            else:
+                                self.assertLess(layout.height, normal_height)
+                            if skin == 'industrial':
+                                self.assertTrue(any(c.args == ('steam-nameplate.jpg',) for c in textures.call_args_list))
+                            else:
+                                stops = w._scene.backdrop[0][-1]
+                                if not hide and not limit:
+                                    original = stops
+                                else:
+                                    self.assertEqual(stops, original)
+                                if skin == 'ocean':
+                                    self.assertGreaterEqual(layout.height - stops[-1], 32)
+
+    def test_anttrail_survives_hidden_cost_and_height_limit_in_every_theme(self):
+        from skins import SKINS
+        w = self.w
+        w._init_demo_data()
+        w.set_view_mode('expanded')
+        for skin in SKINS:
+            w.set_skin(skin)
+            for hidden, limit in ((['cost'], 0), ([], 2)):
+                with self.subTest(skin=skin, hidden=hidden, limit=limit):
+                    w.display_options.update(full=hidden, limit=limit)
+                    w.draw()
+                    self.finish_animation()
+                    w.grab()
+                    rects = {key: rect for rect, key, _ in w._hit_regions}
+                    self.assertNotIn('cost-turn', rects)
+                    self.assertNotIn('cost-session', rects)
+                    self.assertIn('anttrail', rects)
+                    ant = rects['anttrail']
+                    self.assertEqual(w._hit_test(ant.center())[0], 'anttrail')
+                    self.assertFalse(ant.intersects(rects['resize-bottom']))
+                    self.assertFalse(ant.intersects(rects['resize-se']))
+                    self.assertGreaterEqual(ant.top(), w._expanded_parts(w._paint_snapshot)[0].feedback.bottom)
 
     def test_anttrail_previews_locally_and_only_opens_the_explicit_link(self):
         self.use_pill()
@@ -2659,6 +2922,42 @@ class HUDInteractionTests(unittest.TestCase):
                 self.assertFalse(w._menu_open)
                 self.assertIsNone(w.cost_scope)
                 self.assertEqual(w.logical_height, height)
+
+    def test_cost_summary_stays_fixed_and_explicit_collapse_restores_height(self):
+        from skins import SKINS
+        w = self.w
+        w._init_demo_data()
+        w.set_view_mode('expanded')
+        for skin in SKINS:
+            w.set_skin(skin)
+            for language in ('zh', 'en'):
+                with self.subTest(skin=skin, language=language):
+                    w.set_language(language)
+                    w.cost.update(turn='$7.64', session='$186.08', note='')
+                    w.draw()
+                    self.finish_animation()
+                    height = w.logical_height
+                    original = {k:r for r,k,_ in w._hit_regions if k in ('cost-turn','cost-session','anttrail')}
+                    w.cost.update(turn='—', session='$45.36（部分）', note='用量记录不完整')
+                    w.draw()
+                    w.grab()
+                    rects = {k:r for r,k,_ in w._hit_regions}
+                    self.assertEqual(w.logical_height, height)
+                    self.assertNotIn('cost-note', rects)
+                    self.assertNotIn('cost-collapse', rects)
+                    self.assertEqual(original, {k:rects[k] for k in original})
+                    self.assertIn('部分' if language=='zh' else 'partial',
+                                  next(t for _,k,t in w._hit_regions if k=='cost-session'))
+                    for scope in ('turn', 'session'):
+                        w._trigger_action('cost-'+scope)
+                        w.grab()
+                        self.assertGreater(w.logical_height, height)
+                        self.assertIn('cost-note', {k for _, k, _ in w._hit_regions})
+                        point = self.hit('cost-collapse')
+                        self.mouse(QEvent.MouseButtonPress, point)
+                        self.mouse(QEvent.MouseButtonRelease, point)
+                        self.assertIsNone(w.cost_scope)
+                        self.assertEqual(w.logical_height, height)
 
     def test_amount_click_toggles_and_switches_scopes_and_survives_a_live_refresh(self):
         w = self.w
@@ -3014,6 +3313,7 @@ class HUDInteractionTests(unittest.TestCase):
         self.assertIn('No model calls', ui('检测页加载超时，已重试一次，未请求模型。'))
 
     def test_gear_and_right_click_share_picker_lock_and_update_actions(self):
+        import release
         w = self.w
         menus = []
         def run_menu(label, gear=False):
@@ -3036,16 +3336,31 @@ class HUDInteractionTests(unittest.TestCase):
         with patch.object(w, 'choose') as choose:
             run_menu('切换或跟随对话', gear=True)
             choose.assert_called_once()
-        run_menu('锁定位置')
+        run_menu('显示设置…')
         self.assertEqual(menus[0], menus[1])
-        self.assertEqual(len([x for x in menus[0] if x]), 12)
-        self.assertIn('参加内测', menus[0])
-        self.assertNotIn('固定完整面板', menus[0])
-        self.assertIn('外观主题', menus[0])
-        self.assertTrue({'退出 Astra', '视图', '显示设置…', '刷新额度', '重新读取对话'} <= set(menus[0]))
+        self.assertEqual(menus[0], [
+            '模型指纹…', '额度守护…', '',
+            '显示设置…', '外观主题', '视图', '',
+            '切换或跟随对话…', '刷新对话与额度', '',
+            '设置与更新 · v' + release.VERSION, '关于本插件', '加入内测', '', '退出 Astra'])
+        toggle = w.display_dialog.pin_toggle
+        self.assertFalse(toggle.isChecked())
+        QTest.mouseClick(toggle, Qt.LeftButton)
         self.assertTrue(w.pin)
-        run_menu('解锁位置', gear=True)
+        self.assertTrue(read_preferences(w.preferences_path)['pin'])
+        w.display_dialog.accept()
+        run_menu('显示设置…', gear=True)
+        self.assertTrue(toggle.isChecked())
+        QTest.mouseClick(toggle, Qt.LeftButton)
+        w.display_dialog.accept()
         self.assertFalse(read_preferences(w.preferences_path)['pin'])
+        with patch.object(w,'retry_read') as reload_chat, patch.object(w,'request_quota_refresh') as refresh:
+            run_menu('刷新对话与额度')
+            reload_chat.assert_called_once_with()
+            refresh.assert_called_once_with()
+        with patch.object(w,'_open_homepage') as about:
+            run_menu('关于本插件')
+            about.assert_called_once_with()
         with patch('updates.check', side_effect=OSError('offline')) as check:
             run_menu('设置与更新')
             QTest.qWait(80)
@@ -3169,7 +3484,7 @@ class HUDInteractionTests(unittest.TestCase):
         QTimer.singleShot(0, select_full)
         QTest.mouseClick(w, Qt.RightButton, pos=QPoint(40, 20))
         self.finish_animation()
-        self.assertEqual(view_labels, ['输入栏统计条', '独立悬浮胶囊', '常驻精简速率卡', '常驻完整面板'])
+        self.assertEqual(view_labels, ['输入栏统计条', '独立悬浮胶囊', '常驻完整面板'])
         self.assertEqual(w.view_mode, 'expanded')
         self.assertEqual(w.geometry(), expanded)
         click_header()
@@ -3177,69 +3492,127 @@ class HUDInteractionTests(unittest.TestCase):
     def test_x_collapses_without_stopping_and_exit_is_only_in_menu(self):
         w = self.w
         w.host['composer_slot'] = (-3280, w.host['y']+880, -2810, w.host['y']+908)
-        for mode in ('expanded', 'compact'):
-            w.set_view_mode(mode)
-            self.finish_animation()
-            toolbar = [k for _,k,_ in w._hit_regions if k in ('theme','settings','close','collapse')]
-            self.assertEqual(toolbar, ['theme','settings','collapse'])
-            pos = self.hit('collapse')
-            self.mouse(QEvent.MouseButtonPress, pos)
-            self.mouse(QEvent.MouseButtonRelease, pos)
-            self.finish_animation()
-            self.assertFalse(w.closed)
-            self.assertTrue(w.isVisible())
-            self.assertEqual(w.view_mode, 'auto')
-            self.assertEqual(w._display_state, 'pill')
-            QTest.mouseClick(w, Qt.LeftButton, pos=w.rect().center())
-            self.finish_animation()
-            self.assertEqual(w._display_state, 'expanded')
+        w.set_view_mode('expanded')
+        self.finish_animation()
+        toolbar = [k for _,k,_ in w._hit_regions if k in ('theme','settings','close','collapse')]
+        self.assertEqual(toolbar, ['theme','settings','collapse'])
+        pos = self.hit('collapse')
+        self.mouse(QEvent.MouseButtonPress, pos)
+        self.mouse(QEvent.MouseButtonRelease, pos)
+        self.finish_animation()
+        self.assertFalse(w.closed)
+        self.assertTrue(w.isVisible())
+        self.assertEqual(w.view_mode, 'auto')
+        self.assertEqual(w._display_state, 'pill')
+        QTest.mouseClick(w, Qt.LeftButton, pos=w.rect().center())
+        self.finish_animation()
+        self.assertEqual(w._display_state, 'expanded')
         def quit_from_menu():
             menu = self.app.activePopupWidget()
             action = next((a for a in menu.actions() if a.text() == '退出 Astra'), None)
             if action:
                 QTest.mouseClick(menu, Qt.LeftButton, pos=menu.actionGeometry(action).center())
             menu.close()
-        with patch.object(w, 'close') as close:
+        with patch.object(w, 'close') as close, patch.object(w, '_confirm_exit') as confirm:
             QTimer.singleShot(0, quit_from_menu)
             QTest.mouseClick(w, Qt.RightButton, pos=QPoint(40,20))
-            close.assert_called_once_with(manual=True)
+            confirm.assert_called_once_with()
+            close.assert_not_called()
+
+    def test_exit_confirmation_requires_explicit_acceptance(self):
+        from PySide6.QtWidgets import QPushButton
+        w = self.w
+        for lang in ('zh', 'en'):
+            w.set_language(lang)
+            for choice in ('escape', 'cancel', 'return', 'close', 'quit'):
+                with self.subTest(lang=lang, choice=choice), patch.object(w, 'close') as close:
+                    observed = []
+                    def pick():
+                        dialog = self.app.activeModalWidget()
+                        try:
+                            buttons = dialog.findChildren(QPushButton)
+                            quit_button = next(b for b in buttons if b.objectName() == 'quit')
+                            cancel = next(b for b in buttons if b.isDefault())
+                            observed.append((cancel.text(), quit_button.text()))
+                            if choice == 'close':
+                                dialog.close()
+                            elif choice in ('escape', 'return'):
+                                QTest.keyClick(dialog, Qt.Key_Escape if choice == 'escape' else Qt.Key_Return)
+                            else:
+                                QTest.mouseClick(quit_button if choice == 'quit' else cancel, Qt.LeftButton)
+                        finally:
+                            if dialog and dialog.isVisible():
+                                dialog.reject()
+                    QTimer.singleShot(0, pick)
+                    w._confirm_exit()
+                    self.assertEqual(observed, [(w.ui('取消'), w.ui('退出 Astra'))])
+                    if choice == 'quit':
+                        close.assert_called_once_with(manual=True)
+                    else:
+                        close.assert_not_called()
+
+    def test_menu_icons_and_groups_follow_the_active_theme(self):
+        from skins import SKINS
+        w = self.w
+        themes = set()
+        for skin in SKINS:
+            w.set_skin(skin)
+            for lang in ('zh', 'en'):
+                w.set_language(lang)
+                w.beta_updates = lang == 'en'
+                menu = w._build_context_menu()
+                try:
+                    actions = [a for a in menu.actions() if not a.isSeparator()]
+                    self.assertEqual(len(actions), 11)
+                    self.assertEqual(actions[0].text(), w.ui('模型指纹…'))
+                    self.assertEqual(actions[-2].text(), w.ui('已加入内测' if w.beta_updates else '加入内测'))
+                    if lang == 'en':
+                        self.assertTrue(all(not any('一' <= ch <= '龥' for ch in a.text()) for a in actions), [a.text() for a in actions])
+                    pixels = []
+                    for action in actions:
+                        self.assertFalse(action.icon().isNull(), (skin, action.text()))
+                        img = action.icon().pixmap(20,20).toImage()
+                        self.assertTrue(any(img.pixelColor(x,y).alpha() for x in range(img.width())
+                                            for y in range(img.height())), (skin, action.text()))
+                        pixels.append(bytes(img.constBits()))
+                    themes.add(tuple(pixels))
+                finally:
+                    menu.deleteLater()
+        self.assertEqual(len(themes), len(SKINS))
 
     def test_top_left_resizes_on_first_move_and_keeps_opposite_corner(self):
         w = self.w
-        for mode in ('expanded', 'compact'):
-            w.set_view_mode(mode)
+        w.set_view_mode('expanded')
+        self.finish_animation()
+        for scale in (.75, 1.25, 2):
+            w.set_scale(scale)
             self.finish_animation()
-            for scale in (.75, 1.25, 2):
-                w.set_scale(scale)
-                self.finish_animation()
-                w._set_hover(False, force=True)
-                w.repaint()
-                # 指针刚进窗时，首个 move 可能在悬停重绘之前到达。
-                start = w.mapToGlobal(QPoint(round(5*w.render_scale), round(13*w.render_scale)))
-                self.mouse(QEvent.MouseMove, start)
-                self.assertEqual(w.cursor().shape(), Qt.SizeFDiagCursor)
-                self.assertEqual(w._hover_target, 'resize-nw')
-                if mode == 'expanded':
-                    self.mouse(QEvent.MouseMove, self.hit('resize-top'))
-                    self.assertEqual(w.cursor().shape(), Qt.SizeVerCursor)
-            w.set_scale(1.25)
-            self.finish_animation()
-            before = w.geometry()
-            start = self.hit('resize-nw')
-            self.mouse(QEvent.MouseMove, start)
-            self.mouse(QEvent.MouseButtonPress, start)
-            end = start + QPoint(36, 48)
-            self.mouse(QEvent.MouseMove, end)
-            self.mouse(QEvent.MouseButtonRelease, end)
-            self.assertLess(w.geometry().width(), before.width())
-            self.assertEqual(w.geometry().bottomRight(), before.bottomRight())
-            self.mouse(QEvent.MouseMove, self.hit('resize-nw'))
-            self.assertEqual(w.cursor().shape(), Qt.SizeFDiagCursor)
-            w.toggle_pin()
+            w._set_hover(False, force=True)
             w.repaint()
-            self.assertFalse(any(k.startswith('resize-') for _,k,_ in w._hit_regions))
-            w.toggle_pin()
-
+            # 指针刚进窗时，首个 move 可能在悬停重绘之前到达。
+            start = w.mapToGlobal(QPoint(round(5*w.render_scale), round(13*w.render_scale)))
+            self.mouse(QEvent.MouseMove, start)
+            self.assertEqual(w.cursor().shape(), Qt.SizeFDiagCursor)
+            self.assertEqual(w._hover_target, 'resize-nw')
+            self.mouse(QEvent.MouseMove, self.hit('resize-top'))
+            self.assertEqual(w.cursor().shape(), Qt.SizeVerCursor)
+        w.set_scale(1.25)
+        self.finish_animation()
+        before = w.geometry()
+        start = self.hit('resize-nw')
+        self.mouse(QEvent.MouseMove, start)
+        self.mouse(QEvent.MouseButtonPress, start)
+        end = start + QPoint(36, 48)
+        self.mouse(QEvent.MouseMove, end)
+        self.mouse(QEvent.MouseButtonRelease, end)
+        self.assertLess(w.geometry().width(), before.width())
+        self.assertEqual(w.geometry().bottomRight(), before.bottomRight())
+        self.mouse(QEvent.MouseMove, self.hit('resize-nw'))
+        self.assertEqual(w.cursor().shape(), Qt.SizeFDiagCursor)
+        w.toggle_pin()
+        w.repaint()
+        self.assertFalse(any(k.startswith('resize-') for _,k,_ in w._hit_regions))
+        w.toggle_pin()
     def test_vertical_edges_snap_without_zoom_or_losing_hidden_modules(self):
         w = self.w
         w._init_demo_data()
@@ -3295,7 +3668,7 @@ class HUDInteractionTests(unittest.TestCase):
         w._show_context_menu(w.geometry().center())
         d = w.display_dialog
         self.assertTrue(d.isVisible())
-        for key in [('full','speed'),('full','cost'),('mini','speed'),('card','rounds'),('card','quota')]:
+        for key in [('full','speed'),('full','cost'),('mini','speed')]:
             QTest.mouseClick(d.buttons[key], Qt.LeftButton)
         w.repaint()
         actions = {k for _,k,_ in w._hit_regions}
@@ -3309,9 +3682,10 @@ class HUDInteractionTests(unittest.TestCase):
         QTest.keyClick(d, Qt.Key_Escape)
         self.assertFalse(d.isVisible())
         self.assertEqual(w.hud_snapshot()['composer'][1], 'level1')
-        w.set_view_mode('compact')
+        w.set_view_mode('floating')
         self.finish_animation()
-        self.assertEqual(w.logical_height, 86)
+        self.assertEqual(w._display_state, 'pill')
+        self.assertFalse(any(group == 'card' for group, _ in d.buttons))
         w.set_skin('frosted')
         saved = read_preferences(w.preferences_path)['display']
         self.assertEqual(saved['mini'], ['speed'])
@@ -3343,7 +3717,7 @@ class HUDInteractionTests(unittest.TestCase):
                 x = box.left() if isinstance(box, QRectF) else box.x()
                 texts[args[-1]] = x + QFontMetricsF(self.font()).horizontalAdvance(args[-1])
                 return super().drawText(*args)
-        with patch('hud_qt.QPainter', Capture), patch.object(w, '_small_probe_badge', return_value=('模型一致','#99edb7',False)):
+        with patch('hud_qt.QPainter', Capture), patch.object(w, '_small_probe_badge', return_value=('模型一致','likely_match')):
             for mode, width in [('auto',400),('auto',155),('floating',0)]:
                 w.host['composer_slot'] = (-3280, w.host['y']+880, -3280+width, w.host['y']+908)
                 w.set_view_mode(mode)
@@ -3354,13 +3728,61 @@ class HUDInteractionTests(unittest.TestCase):
                     w.draw()
                     w.grab()
                     update = next(r for r,k,_ in w._hit_regions if k == 'update-notice')
-                    self.assertEqual('模型一致' in texts, 'fingerprint' not in hidden)
+                    self.assertNotIn('模型一致', texts)
+                    lamps = [rect for rect,_,tip in w._hit_regions if tip == '模型一致']
+                    self.assertEqual(len(lamps), int('fingerprint' not in hidden))
                     self.assertEqual(any('42.2' in t for t in texts), 'speed' not in hidden)
                     if 'pace' in hidden:
                         self.assertFalse(any('这条' in t for t in texts))
                     elif width != 155 or 'speed' in hidden:
                         self.assertTrue(any(t.startswith('这条') for t in texts), texts)
-                    self.assertLessEqual(max(texts.values()), update.left()+1, texts)
+                    edges = [*texts.values(), *(r.right() for r in lamps)]
+                    self.assertLessEqual(max(edges), update.left()+1, texts)
+
+    def test_hover_switch_controls_tips_and_only_closes_temporary_panel(self):
+        w = self.w
+        w._init_demo_data()
+        w.set_view_mode('expanded')
+        self.finish_animation()
+        self.mouse(QEvent.MouseMove, self.hit('quota-0'))
+        self.assertFalse(w._tooltip.isVisible())
+        w.set_hover_opens_panel(True)
+        self.mouse(QEvent.MouseMove, self.hit('quota-0'))
+        self.assertTrue(w._tooltip.isVisible())
+        w.set_hover_opens_panel(False)
+        self.assertFalse(w._tooltip.isVisible())
+        self.assertEqual(w._display_state, 'expanded')
+        self.expand()
+        self.assertFalse(w.composer_clicked)
+        w.set_hover_opens_panel(False)
+        self.finish_animation()
+        self.assertEqual(w._display_state, 'pill')
+        w._trigger_action('expand-pill')
+        self.finish_animation()
+        w.set_hover_opens_panel(True)
+        w.set_hover_opens_panel(False)
+        self.assertTrue(w.panel_open)
+        self.assertEqual(w._display_state, 'expanded')
+
+    def test_rechecking_context_releases_height_limit_and_restores_hits(self):
+        w = self.w
+        w._init_demo_data()
+        w.display_options.update(full=['context'], limit=5)
+        w.draw()
+        self.finish_animation()
+        self.assertNotIn('context-window', {key for _, key, _ in w._hit_regions})
+        w.show_display_options()
+        dialog = w.display_dialog
+        self.assertNotIn(('card', 'speed'), dialog.buttons)
+        QTest.mouseClick(dialog.buttons['mini', 'pace'], Qt.LeftButton)
+        self.assertEqual(w.display_options['limit'], 5)
+        QTest.mouseClick(dialog.buttons['full', 'context'], Qt.LeftButton)
+        self.finish_animation()
+        self.assertEqual(read_preferences(w.preferences_path)['display']['limit'], 0)
+        self.assertFalse(dialog.limit.isEnabled())
+        self.assertTrue({'context-window', 'cost-turn'} <= {key for _, key, _ in w._hit_regions})
+        self.assertTrue(w._needs_context_mix())
+        dialog.accept()
 
     def test_settings_menu_enables_and_persists_hover(self):
         self.use_pill()

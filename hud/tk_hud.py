@@ -3,7 +3,7 @@ import os
 import time
 import tkinter as tk
 import webbrowser
-from tkinter import ttk
+from tkinter import messagebox, ttk
 
 import release
 from composer import composer_inks, pace_ink
@@ -141,13 +141,13 @@ class Widget(RuntimeEngine):
         self.root.withdraw()
 
         self.menu = tk.Menu(self.root, tearoff=False, bg=CARD, fg=FG, activebackground=LINE, activeforeground=FG)
-        self.menu.add_command(label='重新读取当前对话数据', command=self.retry_read)
-        self.menu.add_separator()
         self.panel_menu = tk.Menu(self.menu, tearoff=False)
         self.hover_open_var = tk.BooleanVar(value=self.hover_opens_panel)
         self.panel_menu.add_checkbutton(label='悬停打开详情面板', variable=self.hover_open_var,
                                         command=lambda: self.set_hover_opens_panel(self.hover_open_var.get()))
-        self.menu.add_cascade(label='面板设置', menu=self.panel_menu)
+        self.pin_var = tk.BooleanVar(value=self.pin)
+        self.panel_menu.add_checkbutton(label='锁定位置', variable=self.pin_var, command=self.toggle_pin)
+        self.menu.add_cascade(label='显示设置', menu=self.panel_menu)
         self.view_menu = tk.Menu(self.menu, tearoff=False)
         self.view_var = tk.StringVar(value=self.view_mode)
         for ident, label in VIEW_MODES.items():
@@ -155,7 +155,6 @@ class Widget(RuntimeEngine):
                 label=label, variable=self.view_var, value=ident, command=lambda m=ident: self.set_view_mode(m)
             )
         self.menu.add_cascade(label='视图模式', menu=self.view_menu)
-        self.menu.add_command(label='关于本插件', command=lambda: webbrowser.open(release.HOMEPAGE))
         self.skin_menu = tk.Menu(self.menu, tearoff=False)
         self.skin_var = tk.StringVar(value=self.skin)
         for ident, label in SKINS.items():
@@ -179,28 +178,29 @@ class Widget(RuntimeEngine):
         )
         self.menu.add_command(label='展开 / 折叠', command=self.toggle)
         self.menu.add_separator()
-        self.pin_var = tk.BooleanVar(value=self.pin)
-        self.menu.add_checkbutton(label='锁定位置', variable=self.pin_var, command=self.toggle_pin)
         self.menu.add_command(label='恢复独立浮窗右下角位置', command=self.redock)
         self.session_menu = tk.Menu(self.menu, tearoff=False)
         self.session_menu.add_command(label='自动跟随当前对话', command=self.enable_follow)
         self.session_menu.add_command(label='手动选择对话…', command=self.choose)
-        self.session_menu.add_command(label='刷新额度快照', command=self.request_quota_refresh)
         self.session_menu.add_separator()
         self.session_menu.add_command(label='速度按整轮耗时计算，含工具与等待', state='disabled')
         self.menu.add_cascade(label='对话与额度', menu=self.session_menu)
         self.menu.add_separator()
-        self.menu.add_command(label='彻底退出插件', command=lambda: self.close(manual=True))
+        self.menu.add_command(label='刷新对话与额度', command=self.refresh_chat_and_quota)
+        self.menu.add_separator()
+        self.menu.add_command(label='关于本插件', command=lambda: webbrowser.open(release.HOMEPAGE))
+        self.menu.add_separator()
+        self.menu.add_command(label='退出 Astra', command=self._confirm_exit)
 
         self.button_actions = {
             'cost-turn': lambda: self.toggle_cost_detail('turn'),
             'cost-session': lambda: self.toggle_cost_detail('session'),
+            'cost-collapse': lambda: self.toggle_cost_detail(self.cost_scope),
             'expand': lambda: self.set_panel_open(True),
             'collapse': lambda: self.set_panel_open(False),
             'theme': self.cycle_skin,
             'mode': lambda: self.set_minimal(not self.minimal),
             'pin': self.toggle_pin,
-            'fold': self.toggle,
             'chat': self.choose,
             'retry': self.retry_read,
         }
@@ -349,7 +349,7 @@ class Widget(RuntimeEngine):
                 minimal = self.minimal and not self.panel_open
                 hero_end = (96 if minimal else 114) + self.feedback_height
                 bands = {'header': (0, 25), 'speed': (26, hero_end - 3)}
-                if not self.compact and not minimal:
+                if not minimal:
                     bands.update(
                         usage=(hero_end + 2, 199 + self.feedback_height),
                         quota=(202 + self.feedback_height, self.logical_height - 4),
@@ -490,8 +490,7 @@ class Widget(RuntimeEngine):
             return
         self.update_composer_dots(False)
         minimal = self.minimal and not strip and not self.panel_open
-        compact_view = self.compact and not strip
-        full = not minimal and not compact_view
+        full = not minimal
         feedback = self.feedback_line()
         status = self.speed_status(feedback)
         speed = self.speed_readout()
@@ -520,12 +519,11 @@ class Widget(RuntimeEngine):
             self.detail_heading = HUD_NAME
             self.detail_heading_height = self._text_height(self.detail_heading, 11, available, bold=True) + 4
             cost = snap['cost']
-            self.amount_height = max(18, *(self._text_height(text, 12, available//2-6)
-                                          for _, text in cost_buttons(cost, self.cost_scope)))
+            self.amount_height = 22
             self.cost_detail = cost_detail_layout(cost, self.cost_scope, available,
                                                  lambda text, space: self._text_height(text, 11, space), self.round_browser)
-            note_height = max(14, self._text_height(cost['note'], 10, available)) if cost['note'] else 0
-            footer_height = 14 if self.cost_detail.height else 0
+            note_height = max(14, self._text_height(cost['note'], 10, available)) if self.cost_detail.height and cost['note'] else 0
+            footer_height = 36 if self.cost_detail.height else 0
             base_height = 236 + 24*len(windows) + self.detail_heading_height + 17 + self.amount_height + 2 + self.cost_detail.height + footer_height + note_height + 14
         self.logical_height = base_height + self.feedback_height
         self.render_scale = effective_scale(self.scale, self.logical_width, self.logical_height, self.host)
@@ -540,7 +538,6 @@ class Widget(RuntimeEngine):
             self.render_scale,
             self.skin,
             minimal,
-            compact_view,
             bool(strip),
             self.hover,
             self.hover_button,
@@ -619,8 +616,6 @@ class Widget(RuntimeEngine):
         ink = self.themes['header']
         if self.hover:
             buttons = [('theme', '◐'), ('mode', '▫' if minimal else '▪'), ('pin', '锁' if self.pin else '移')]
-            if not minimal:
-                buttons.append(('fold', '+' if self.compact else '−'))
             buttons.append(('collapse', '×'))
             for i, (action, label) in enumerate(buttons):
                 self.button(w - 12 - (len(buttons) - i) * 23, action, label)
@@ -693,7 +688,7 @@ class Widget(RuntimeEngine):
 
         cost = snap['cost']
         y = 236 + dy + 24 * len(quota)
-        self.text(16, y, '费用估算', 11, ink['muted'])
+        self.text(16, y, '费用估算 !' if cost['note'] else '费用估算', 11, ink['muted'])
         for i, (key, text) in enumerate(cost_buttons(cost, self.cost_scope)):
             x, col = 16+i*((w-32)//2), (w-32)//2
             action = 'cost-' + key
@@ -701,10 +696,18 @@ class Widget(RuntimeEngine):
             self.canvas.create_rectangle(x, y+17, x+col-2, y+17+self.amount_height,
                                          fill=ink['bg'], outline='', tags=tags)
             color = ink['accent'] if self.cost_scope == key or self.hover_button == action else ink['fg']
-            self.text(x, y+17, text, 12, color, width=col-6, tags=tags)
+            size = 12
+            while size > 9 and self._text_height(text, size, col-6) > self.amount_height:
+                size -= 1
+            if self._text_height(text, size, col-6) > self.amount_height:
+                text = '部分金额…' if '（部分）' in text else '查看金额…'
+            self.text(x, y+17, text, size, color, width=col-6, tags=tags)
         basis = '按 Codex 企业公开价估算 · 非实际账单'
         basis_y = y+17+self.amount_height+2
         if self.cost_detail.height:
+            self.text(16, basis_y, dict(cost_buttons(cost, self.cost_scope))[self.cost_scope], 11, ink['fg'])
+            self.text(w-16, basis_y, '收起明细 ▴', 11, ink['accent'], anchor='ne', tags=('button-cost-collapse',))
+            basis_y += 22
             line_y = basis_y + 3
             for cell in self.cost_detail.round_cells:
                 x, top = 16+cell.x, line_y+cell.y
@@ -729,7 +732,7 @@ class Widget(RuntimeEngine):
             basis_y += self.cost_detail.height
             self.text(16, basis_y, basis, 10, ink['muted'])
             basis_y += 14
-        if cost['note']:
+        if self.cost_detail.height and cost['note']:
             self.text(16, basis_y, cost['note'], 10, ink['muted'], width=w-32)
 
     def drag_start(self, event):
@@ -895,17 +898,15 @@ class Widget(RuntimeEngine):
                 tags=('drag-grip',),
             )
 
+    def _confirm_exit(self):
+        if messagebox.askyesno('退出 Astra', '确定退出 Astra 并停止后台监测？', parent=self.root, default='no'):
+            self.close(manual=True)
+
     def toggle(self):
-        if self.minimal:
-            self.set_minimal(False)
-            return
-        self.compact = not self.compact
-        self.view_mode = 'compact' if self.compact else 'expanded'
-        self.save_preferences()
-        self.draw()
+        self.set_panel_open(False)
 
     def set_panel_open(self, opened):
-        if not opened and self.view_mode in ('expanded', 'compact'):
+        if not opened and self.view_mode == 'expanded':
             self.set_view_mode('auto')
             return
         self.composer_clicked = opened
@@ -958,7 +959,7 @@ class Widget(RuntimeEngine):
         self.panel_open = self.composer_clicked = False
         self.minimal_var.set(self.minimal)
         if hasattr(self, 'view_mode'):
-            self.view_mode = 'auto' if self.minimal else ('compact' if getattr(self, 'compact', False) else 'expanded')
+            self.view_mode = 'auto' if self.minimal else 'expanded'
             self.refresh_composer_strip()
         self.save_preferences()
         self.color_sample_at = 0

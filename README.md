@@ -5,7 +5,7 @@
 
 # Astra Take Me Away
 
-**Windows x64** · Codex Desktop · v1.4.0
+**Windows x64** · Codex Desktop · v1.4.1
 
 ---
 
@@ -13,14 +13,14 @@
 
 在 Codex 桌面版对话旁实时查看生成速度、上下文占用、剩余额度和模型指纹。
 
-**Windows 内测** · [让鱼群游过代码，或把整个 Codex 窗口变成星图。](#codex-全局主题)
+**Windows 正式版** · [让鱼群游过代码，或把整个 Codex 窗口变成星图。](#codex-全局主题)
 
-**目录导航：** [快速开始](#快速开始) · [界面预览](#界面预览)（[Codex 全局主题](#codex-全局主题) · [精选主题](#精选主题) · [四种视图](#四种视图) · [额度守护](#额度守护) · [面板自定义](#面板自定义) · [模型指纹](#模型指纹)）· [注意事项](#注意事项) · [转载与署名](#转载与署名) · [使用说明](使用说明.md) · [版本记录](https://github.com/zhaotingding/Astra_Take_me_away/releases) · [反馈问题](https://github.com/zhaotingding/Astra_Take_me_away/issues)
+**目录导航：** [快速开始](#快速开始) · [界面预览](#界面预览)（[Codex 全局主题](#codex-全局主题) · [精选主题](#精选主题) · [三种视图](#三种视图) · [额度守护](#额度守护) · [面板自定义](#面板自定义) · [模型指纹](#模型指纹)）· [注意事项](#注意事项) · [转载与署名](#转载与署名) · [使用说明](使用说明.md) · [版本记录](https://github.com/zhaotingding/Astra_Take_me_away/releases) · [反馈问题](https://github.com/zhaotingding/Astra_Take_me_away/issues)
 
 ### 快速开始
 
 > [!IMPORTANT]
-> **用梯子时，请开启 TUN 模式（虚拟网卡）。** 在代理软件里选好节点，打开 TUN 开关并保持连接。只开「系统代理」可能导致抽检超时；能直连可跳过。
+> **需要代理时**，v1.4.1 可在「设置与更新 → 抽检代理」选择 Windows 系统代理或自定义 HTTP 代理，无需开启 TUN。能直连可跳过。
 
 1. **[下载已发布的 Windows 安装包 · EXE](https://github.com/zhaotingding/Astra_Take_me_away/releases/latest)**：在 **Assets** 里选不带 `delta` 的 Windows x64 安装包。
 2. **安装**：在浏览器按 `Ctrl + J` 找到 `.exe`，双击运行，按默认选项点「安装」→「完成」。
@@ -36,10 +36,9 @@
 </details>
 
 <details>
-<summary>找不到 TUN 开关，或者看不到浮窗？</summary>
+<summary>抽检连接超时，或者看不到浮窗？</summary>
 
-- **找 TUN**：到代理软件的首页或设置里打开「TUN 模式」或「虚拟网卡」。[Clash Verge Rev 图解](https://www.clashverge.dev/guide/quickstart.html)
-- **检查连接**：先确认 Codex 桌面版能正常回复；若浏览器能上网但抽检超时，请检查 TUN 是否已开启且节点可用。
+- **使用内网 VPN** 时可保留原有路由。先试「Windows 系统代理」。如果 CLI 不支持或仍然超时，选择「自定义 HTTP 代理」并填写代理客户端实际的 HTTP 或混合端口。[抽检代理说明](使用说明.md#抽检代理)
 - **只看到设置窗口？**：双击桌面快捷方式，按「设置与更新」中的连接提示操作，遇到采集故障可点「重试采集」。浮窗收起时，单击 Codex 输入栏统计条即可展开。
 
 </details>
@@ -48,7 +47,7 @@
 
 #### Codex 全局主题
 
-**Windows 内测版** · [查看 v1.4.1-beta.8 的更新说明](https://github.com/zhaotingding/Astra_Take_me_away/releases/tag/v1.4.1-beta.8)
+**Windows 正式版** · [查看 v1.4.1 更新说明](https://github.com/zhaotingding/Astra_Take_me_away/releases/tag/v1.4.1)
 
 右键浮窗，打开 **外观主题 → Codex 全局主题**。全局主题和浮窗皮肤分别保存，你可以让鱼群游过代码，也可以在星空下放一个海洋浮窗。两种场景都不阻挡点击。下图截自 Windows 版 Codex 的新聊天页，已遮挡个人信息。
 
@@ -60,10 +59,12 @@
 
 ![星空典藏实机截图，深色的 Codex 新聊天页上可见星点和星座连线](docs/images/astra-global-cosmos.png)
 
-<details>
-<summary>如何体验内测版、切换或恢复配色？</summary>
+**已知问题**　部分设备上星空的左侧栏和顶部仍比正文偏灰。边缘校色只能减轻色差，无法保证全窗一致。
 
-1. 首次安装请先下载[最新正式版](https://github.com/zhaotingding/Astra_Take_me_away/releases/latest)。在 **设置与更新** 中加入内测，检查更新并安装内测版。
+<details>
+<summary>如何切换或恢复配色？</summary>
+
+1. 首次安装请下载[最新正式版](https://github.com/zhaotingding/Astra_Take_me_away/releases/latest)。已有安装可在 **设置与更新** 中检查更新。
 2. 如果主题与底色不匹配，可选 **稍后**。如需应用推荐配色，请先保存工作，再选择 **应用配色并重启 Codex**。Astra 会备份原配色，并在重启后检查窗口底色。
 3. 在 **Codex 全局主题** 中选择 **关闭** 可隐藏场景。若要还原底色，请选 **恢复原配色…** 并确认重启。
 
@@ -71,7 +72,7 @@
 
 #### 精选主题
 
-右键浮窗选择 **外观主题**，或点击主题图标快速轮换。新装和首次从旧版升级时默认使用海洋世界，后续升级保留你的选择。下方动图使用演示数据，背景插画仅用于展示。
+右键浮窗选择 **外观主题 → UI 界面主题**，或点击主题图标快速轮换。未设置时默认使用海洋世界，升级保留你的选择。下方动图使用演示数据，背景插画仅用于展示。
 
 **海洋世界**　气泡从浮窗两侧升起。读数为 **57.8 tok/s** 时，5 是小丑鱼，7 是鲨鱼，8 是章鱼。冲浪手标记最新速率，生成加速时鲨鱼现身。水族箱显示上下文构成，小海龟沿潮汐环倒计时。
 
@@ -98,23 +99,23 @@
 
 </details>
 
-#### 四种视图
+#### 三种视图
 
 以下四组动图依次展示 **海洋世界、星空典藏、森林像素、蒸汽时代**。顶部横线标出当前主题，金框标出操作位置。所有读数和抽检结果均为演示数据。
 
-右键浮窗，选择 **视图**，即可切换完整面板、精简速率卡、独立悬浮胶囊和输入栏统计条。输入栏统计条跟随输入栏底色。
+右键浮窗，选择 **视图**，即可切换 **输入栏统计条**、**独立悬浮胶囊** 和 **常驻完整面板**。下方动图录自旧版，其中的精简速率卡已并入完整面板。
 
 ![四个主题依次展示完整面板、精简速率卡、独立悬浮胶囊和输入栏统计条](docs/images/astra-views-zh.webp)
 
 #### 额度守护
 
-点击完整面板的 **额度守护**，分别设置 5 小时和 7 天额度重置后的动作。选择轮询间隔，再点 **保存设置**。默认关闭，启用后自动发送会消耗额度。[了解额度与重置规则](使用说明.md#额度与重置)
+在 **显示设置 → 显示 → 完整面板** 勾选 **账户额度**，点击面板的 **额度守护**，分别设置 5 小时和 7 天额度重置后的动作。选择轮询间隔，再点 **保存设置**。默认关闭，启用后自动发送会消耗额度。[了解额度与重置规则](使用说明.md#额度与重置)
 
 ![四个主题中的额度守护设置，分别选择 HELLO、独立抽检和轮询间隔](docs/images/astra-quota-guard-zh.webp)
 
 #### 面板自定义
 
-点浮窗右上角 **齿轮 → 显示设置…**。在 **显示** 中勾选模块，在 **外观** 中调整曲线颜色、数字样式和动效，在 **提醒** 中设置上下文压缩阈值与五档额度提示词。设置自动保存，升级后保留。
+新用户的完整面板默认只显示 **模型指纹** 和 **实时速度**。点浮窗右上角 **齿轮 → 显示设置…**。在 **显示** 中锁定位置或勾选模块，在 **外观** 中调整曲线颜色、数字样式和动效，在 **提醒** 中设置上下文压缩阈值与五档额度提示词。设置自动保存，升级后保留。
 
 ![四个主题的显示设置，隐藏费用估算、切换曲线颜色并查看提醒选项](docs/images/astra-customize-zh.webp)
 
@@ -148,14 +149,14 @@
 
 Monitor live generation speed, context window usage, remaining quota, and model fingerprints right beside Codex Desktop on Windows x64.
 
-**Windows beta** · [Watch fish swim past your code or turn the whole Codex window into a star map.](#codex-global-themes)
+**Windows v1.4.1** · [Watch fish swim past your code or turn the whole Codex window into a star map.](#codex-global-themes)
 
-**Contents:** [Quick Start](#quick-start) · [UI Preview](#ui-preview) ([Codex global themes](#codex-global-themes) · [Featured themes](#featured-themes) · [Four views](#four-views) · [Quota Guard](#quota-guard) · [Panel Customization](#panel-customization) · [Model Fingerprints](#model-fingerprints)) · [Notes](#notes) · [Attribution & License](#attribution--license) · [User Guide (ZH)](使用说明.md) · [Releases](https://github.com/zhaotingding/Astra_Take_me_away/releases) · [Issues](https://github.com/zhaotingding/Astra_Take_me_away/issues)
+**Contents:** [Quick Start](#quick-start) · [UI Preview](#ui-preview) ([Codex global themes](#codex-global-themes) · [Featured themes](#featured-themes) · [Three views](#three-views) · [Quota Guard](#quota-guard) · [Panel Customization](#panel-customization) · [Model Fingerprints](#model-fingerprints)) · [Notes](#notes) · [Attribution & License](#attribution--license) · [User Guide (ZH)](使用说明.md) · [Releases](https://github.com/zhaotingding/Astra_Take_me_away/releases) · [Issues](https://github.com/zhaotingding/Astra_Take_me_away/issues)
 
 ### Quick Start
 
 > [!IMPORTANT]
-> **Using a proxy? Enable TUN mode (virtual network adapter).** Select a working node, turn on the TUN switch in your proxy client, and keep it connected. System proxy mode alone may cause probe requests to time out. Skip this if you connect directly.
+> **Using a proxy?** In v1.4.1, open **Settings & updates → Probe proxy** to use the Windows system proxy or a custom HTTP proxy without TUN. Skip this if you connect directly.
 
 1. **[Download the published Windows installer · EXE](https://github.com/zhaotingding/Astra_Take_me_away/releases/latest)**: Under **Assets**, choose the Windows x64 installer without `delta` in its name.
 2. **Install**: Press `Ctrl + J` in your browser to locate the `.exe`, double-click it, and keep the default options (**安装 / Install** → **完成 / Finish**).
@@ -171,10 +172,9 @@ Open the [latest release page](https://github.com/zhaotingding/Astra_Take_me_awa
 </details>
 
 <details>
-<summary>Can't find the TUN switch, or the HUD isn't showing?</summary>
+<summary>Probes timing out or the HUD missing?</summary>
 
-- **Enable TUN**: Look for **TUN Mode** or **Virtual Network Adapter** on the home screen or settings page of your proxy app. [Clash Verge Rev Quickstart](https://www.clashverge.dev/guide/quickstart.html)
-- **Check connectivity**: Make sure Codex Desktop itself can reply normally. If your browser works fine but probes time out, verify that TUN is turned on and your node is reachable.
+- **Using an intranet VPN?** Keep your current routing rules. Try **Windows system proxy**. If the CLI lacks support or probes still time out, choose **Custom HTTP proxy** and enter your proxy client's HTTP or mixed port.
 - **Only the Settings window opened?**: Double-click the desktop shortcut and check the capture status message under Settings & Updates; click **Retry capture** (`重试采集`) if needed. When the HUD is collapsed, click the compact strip on the Codex input bar to expand it.
 
 </details>
@@ -183,7 +183,7 @@ Open the [latest release page](https://github.com/zhaotingding/Astra_Take_me_awa
 
 #### Codex global themes
 
-**Windows beta** · [See what’s new in v1.4.1-beta.8](https://github.com/zhaotingding/Astra_Take_me_away/releases/tag/v1.4.1-beta.8)
+**Windows stable release** · [See what’s new in v1.4.1](https://github.com/zhaotingding/Astra_Take_me_away/releases/tag/v1.4.1)
 
 Right-click the HUD and open **Theme → Codex global theme**. Astra saves the window and HUD themes separately, so you can pair an Ocean panel with a starry sky. Click through either scene as you work. These screenshots show the new chat screen in Codex for Windows with the interface set to Chinese. Personal details are masked.
 
@@ -195,10 +195,12 @@ Right-click the HUD and open **Theme → Codex global theme**. Astra saves the w
 
 ![Deep Cosmos in Codex for Windows with stars and constellation lines across the dark window](docs/images/astra-global-cosmos.png)
 
-<details>
-<summary>How do I try the beta, switch colors or restore my original palette?</summary>
+**Known issue**　In Deep Cosmos, the sidebar and title bar can still look grayer than the chat on some devices. Edge correction may only partially reduce the difference.
 
-1. For a new installation, start with the [latest stable release](https://github.com/zhaotingding/Astra_Take_me_away/releases/latest). In **Settings & updates**, choose **Join beta**, check for updates and install the beta.
+<details>
+<summary>How do I switch colors or restore my original palette?</summary>
+
+1. For a new installation, start with the [latest stable release](https://github.com/zhaotingding/Astra_Take_me_away/releases/latest). Existing users can check for updates in **Settings & updates**.
 2. If the background doesn’t match, choose **Later** to keep your current colors. To apply the suggested palette, save your work first, then choose **Apply colors and restart Codex**. Astra backs up your colors and checks the window after restart.
 3. Choose **Off** under **Codex global theme** to hide the scene. To restore the previous palette, choose **Restore original colors…** and confirm the restart.
 
@@ -206,7 +208,7 @@ Right-click the HUD and open **Theme → Codex global theme**. Astra saves the w
 
 #### Featured themes
 
-Right-click the HUD and choose **Theme**, or click the theme icon to cycle through the options. New installs and the first update from an older build start in Ocean. Later updates keep your choice. The animations below use demo data. The illustrated backdrops are for the preview only.
+Right-click the HUD and choose **Theme → HUD theme**, or click the theme icon to cycle through the options. Ocean is the default. Updates keep your choice. The animations below use demo data. The illustrated backdrops are for the preview only.
 
 **Ocean** — Bubbles rise along the edges of the HUD. At **57.8 tok/s**, a clownfish forms the 5, a shark the 7, and an octopus the 8. A shark joins the surfer on the chart as generation speeds up. The aquarium shows what fills your context window, and a turtle circles each reset timer.
 
@@ -233,23 +235,23 @@ Themes marked **WIP** are also available to try. Adaptive contrast is listed sep
 
 </details>
 
-#### Four views
+#### Three views
 
 Each animation cycles through **Ocean, Deep Cosmos, Forest Pixel and Steam Age**. The underline marks the current theme. Gold outlines highlight controls. All readings and probe results use demo data.
 
-Right-click the HUD and choose **View** to switch between the full panel, compact card, floating pill and input strip. The strip matches the background of the input bar.
+Right-click the HUD and choose **View** to switch between the **Input strip**, **Floating pill** and **Full panel**. The animation below shows an earlier release. The compact card has since been retired, and existing users of that view switch to the full panel.
 
 ![Full panel, compact card, floating pill and input strip in all four themes](docs/images/astra-views-en.webp)
 
 #### Quota Guard
 
-Click **Guard** on the full panel. Choose what happens when each quota resets (5 hours or 7 days), set the polling interval and click **Save**. Quota Guard is off by default. Automatic messages use quota.
+Enable **Quota** under **Display settings → Display → Full panel**, then click **Guard** on the panel. Choose what happens when each quota resets (5 hours or 7 days), set the polling interval and click **Save**. Quota Guard is off by default. Automatic messages use quota.
 
 ![Quota Guard in all four themes with separate reset actions and a polling interval](docs/images/astra-quota-guard-en.webp)
 
 #### Panel Customization
 
-Open **Gear → Display settings…**. Choose modules under **Display**, adjust chart colors, digit styles and animations under **Appearance**, and set compaction thresholds and quota hints under **Alerts**. Settings save automatically and persist across updates.
+For new users, the full panel initially shows only **Fingerprints** and **Live speed**. Open **Gear → Display settings…**. Lock the position or choose modules under **Display**, adjust chart colors, digit styles and animations under **Appearance**, and set compaction thresholds and quota hints under **Alerts**. Settings save automatically and persist across updates.
 
 ![Display settings in all four themes with the cost estimate hidden, the chart color changed and alerts shown](docs/images/astra-customize-en.webp)
 

@@ -6,12 +6,13 @@ from threading import Thread
 from urllib.error import HTTPError
 
 from PySide6.QtCore import Qt, Signal, QTimer
-from PySide6.QtWidgets import (QApplication, QDialog, QFrame, QHBoxLayout, QLabel,
+from PySide6.QtWidgets import (QApplication, QDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
                                QProgressBar, QPushButton, QVBoxLayout)
 import release
 from skin_art import dialog_edge
 from qt_controls import apply_skin_controls, ChoiceBox, HelpDot, control_styles
 from hud_model import HUD_NAME
+from dubias_local import codex_proxy_hint
 from runtime import CAPTURE_FAILURES
 from skins import SKINS, SKIN_GROUPS
 from ui_language import LANGUAGES
@@ -21,6 +22,24 @@ import updates
 CHECK_SECONDS = 10 * 60
 RETRY_SECONDS = 2 * 60
 REQUIRE_FULL = 31  # setup.nsi：增量不适用，尚未切换旧程序
+INSTALL_ERRORS = {
+    2: '另一个安装程序正在运行，请等它结束再试。',
+    3: '无法验证旧安装并恢复登记。请检查原目录和文件清单。',
+    4: '安装登记与原程序不符。请用完整包检查原安装目录。',
+    5: '安装目录受保护或含有其他文件。请选择原安装目录或空目录。',
+    8: '安装或回滚未完成。请关闭占用文件的程序，再运行安装包。',
+    10: '安装路径无效，请检查路径。',
+    11: '无法访问安装目录，请检查权限。',
+    20: '旧版未退出。请先结束抽检或计分，再重试。',
+    21: '无法备份旧版。请关闭占用程序目录的应用。',
+    22: '无法切换程序文件。请解除文件占用后重试。',
+    23: '无法完成安装登记或重启。请检查快捷方式及目录权限。',
+    24: '安装文件校验失败，请重新下载完整包。',
+    25: '安装盘可用空间不足，请清理后重试。',
+    26: '暂存或备份目录无法使用。请确认没有其他安装任务。',
+    REQUIRE_FULL: '增量包与本机版本不匹配或旧文件缺失。请核对版本或修复原安装。',
+}
+PROXY_MODES = {'codex': '跟随 Codex 设置', 'system': 'Windows 系统代理', 'custom': '自定义 HTTP 代理'}
 
 
 def download_label(item):
@@ -117,6 +136,15 @@ class Settings(QDialog):
         self.language_box.activated.connect(lambda index: hud.set_language(self.language_box.itemData(index)))
         language_row.addWidget(self.language_box)
         body.addLayout(language_row)
+        proxy_row = QHBoxLayout()
+        proxy_row.addWidget(QLabel('抽检代理'))
+        proxy_row.addStretch()
+        self.proxy = QPushButton()
+        self.proxy.setMinimumWidth(196)
+        self.proxy.clicked.connect(self.choose_proxy)
+        self.proxy.setEnabled(not hud._demo_mode)
+        proxy_row.addWidget(self.proxy)
+        body.addLayout(proxy_row)
         beta_row = QHBoxLayout()
         beta_row.addWidget(QLabel('内测计划'))
         beta_row.addStretch()
@@ -174,6 +202,93 @@ class Settings(QDialog):
             self.timer.start(30_000)
             QTimer.singleShot(1800, self, self.check_if_due)
 
+    def sync_proxy(self):
+        mode = self.hud.auto_probe.proxy
+        self.ui.set(self.proxy, PROXY_MODES.get(mode, PROXY_MODES['custom']))
+
+    def choose_proxy(self):
+        auto = self.hud.auto_probe
+        login = auto.login
+        dialog = QDialog(self, Qt.Dialog | Qt.WindowStaysOnTopHint)
+        dialog.setWindowTitle(self.ui('抽检代理'))
+        body = QVBoxLayout(dialog)
+        body.setContentsMargins(20, 18, 20, 18)
+        body.setSpacing(12)
+        title = QLabel(self.ui('抽检代理'))
+        title.setObjectName('name')
+        body.addWidget(title)
+        choice = ChoiceBox()
+        for mode, label in PROXY_MODES.items():
+            choice.addItem(self.ui(label), mode)
+        custom = auto.proxy not in PROXY_MODES
+        choice.setCurrentIndex(choice.findData('custom' if custom else auto.proxy))
+        body.addWidget(choice)
+        address = QLineEdit(auto.proxy if custom else '')
+        address.setPlaceholderText('http://127.0.0.1:7897')
+        address.setAccessibleName(self.ui('HTTP 代理地址'))
+        body.addWidget(address)
+        hint = QLabel()
+        hint.setWordWrap(True)
+        hint.setFixedWidth(336)
+        body.addWidget(hint)
+        scope = QLabel(self.ui('按当前账号保存，从下一批抽检或守护请求生效。不修改系统或 Codex 设置。'))
+        scope.setObjectName('hint')
+        scope.setWordWrap(True)
+        scope.setFixedWidth(336)
+        body.addWidget(scope)
+        error = QLabel()
+        error.setWordWrap(True)
+        error.setFixedWidth(336)
+        error.setStyleSheet("color:" + self.hud._active_theme()['warn'])
+        error.hide()
+        body.addWidget(error)
+        row = QHBoxLayout()
+        row.addStretch()
+        cancel = QPushButton(self.ui('取消'))
+        save = QPushButton(self.ui('保存设置'))
+        save.setObjectName('save')
+        save.setDefault(True)
+        row.addWidget(cancel)
+        row.addWidget(save)
+        body.addLayout(row)
+
+        def refresh():
+            mode = choice.currentData()
+            address.setVisible(mode == 'custom')
+            if mode == 'codex':
+                message = codex_proxy_hint(auto.home)
+            elif mode == 'system':
+                message = '让 Codex CLI 使用 Windows 系统代理。请先开启系统代理，旧版 CLI 可改用自定义地址。'
+            else:
+                message = '填写可信的 HTTP 代理地址和端口。无需开启 TUN，不支持账号或密码。'
+            hint.setText(self.ui(message))
+            error.hide()
+            dialog.adjustSize()
+
+        def apply():
+            mode = choice.currentData()
+            value = address.text().strip() if mode == 'custom' else mode
+            if login != auto.login:
+                message = '登录状态已变化，请重新打开面板。'
+            elif mode == 'custom' and not value.startswith('http://'):
+                message = '请输入 HTTP 代理地址和端口，不含账号、密码或路径。'
+            elif auto.set_options(auto.override, auto.review_enabled, proxy=value):
+                dialog.accept()
+                return
+            else:
+                message = auto.error
+            error.setText(self.ui(message))
+            error.show()
+            dialog.adjustSize()
+
+        choice.currentIndexChanged.connect(refresh)
+        cancel.clicked.connect(dialog.reject)
+        save.clicked.connect(apply)
+        refresh()
+        dialog.exec()
+        dialog.deleteLater()
+        self.sync_proxy()
+
     def confirm_beta(self):
         if self.working and not self.checking:
             return
@@ -222,6 +337,7 @@ class Settings(QDialog):
             self.check()
 
     def sync_language(self):
+        self.sync_proxy()
         self.ui.set(self.beta, '已加入内测' if self.hud.beta_updates else '参加内测')
         self.beta.setToolTip(self.ui('点击退出内测' if self.hud.beta_updates else '点击了解内测计划'))
         self.language_box.setCurrentIndex(self.language_box.findData(self.hud.language))
@@ -236,12 +352,12 @@ class Settings(QDialog):
         self._capture_theme = None
         self.setStyleSheet(f"""
             QDialog {{background:{t['surface']};{dialog_edge(t)}}}
-            QLabel, QPushButton, QComboBox, QAbstractItemView {{color:{t['fg']};font:13px 'Microsoft YaHei UI'}}
+            QLabel, QPushButton, QComboBox, QLineEdit, QAbstractItemView {{color:{t['fg']};font:13px 'Microsoft YaHei UI'}}
             QFrame#rule {{background:{t['dim']};}}
             QLabel#name {{font:600 15px 'Segoe UI'; color:{t['fg']}}}
             QLabel#hint {{color:{t['muted']};font-size:12px}}
             QLabel#capture {{font-weight:600}}
-            QPushButton, QComboBox, QAbstractItemView {{background:{t['tile']};border:1px solid {t['dim']};
+            QPushButton, QComboBox, QLineEdit, QAbstractItemView {{background:{t['tile']};border:1px solid {t['dim']};
                 border-radius:6px;padding:7px 12px}}
             QPushButton:hover, QComboBox:hover {{border-color:{t['accent']}}}
             QPushButton:disabled {{color:{t['faint']}}}
@@ -300,6 +416,7 @@ class Settings(QDialog):
 
     def present(self):
         self.apply_theme()
+        self.sync_proxy()
         self.refresh_capture()
         # 重新打开时恢复最小化的窗口，并跟随浮窗所在屏幕。
         self.showNormal()
@@ -344,7 +461,8 @@ class Settings(QDialog):
             message = '增量不可用，改为下载' if fallback else '正在下载'
             self.ui.set(self.status, f"{message} · {download_label(item)}")
             if 'delta' in item:
-                self.full_fallback = {k:v for k,v in item.items() if k != 'delta'}
+                if not item.get('delta_only'):
+                    self.full_fallback = {k:v for k,v in item.items() if k != 'delta'}
                 item = dict(item['delta'], version=item['version'])
         else:
             self.ui.set(self.status, '正在检查稳定版和内测版…' if beta else '正在检查稳定版…')
@@ -409,7 +527,7 @@ class Settings(QDialog):
                     summary = '暂无更高版本的稳定版'
                 else:
                     summary = '已是最新稳定版'
-            if value and 'size' in value:
+            if value and ('size' in value or 'delta' in value):
                 summary += '\n' + download_label(value)
             self.ui.set(self.status, summary)
         elif busy(self.hud):
@@ -441,4 +559,5 @@ class Settings(QDialog):
             self.use_full()
         else:
             self.full_fallback = None
-            self.finish(None, '安装未完成，请检查磁盘空间、抽测和安装目录后重试。')
+            reason = INSTALL_ERRORS.get(code, '安装程序意外退出，请检查系统提示。')
+            self.finish(None, f'安装失败 · {code}\n{reason}')
