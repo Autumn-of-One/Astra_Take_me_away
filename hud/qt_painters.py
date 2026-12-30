@@ -207,7 +207,7 @@ class HUDPainting:
 
     def _draw_icon(self, p: QPainter, kind: str, rect: QRectF, color: QColor, theme):
         if theme['shell']=='industrial':
-            return steam.icon(p,kind,rect.center(),17)
+            return steam.icon(p,kind,rect.center(),17,theme['fg'] if theme['dark'] and kind=='collapse' else None)
         if theme['icon_style']=='forest':
             return forest.icon(p,kind,rect.center(),18)
         if theme['icon_style']=='cosmos':
@@ -251,10 +251,12 @@ class HUDPainting:
         if theme['shell'] == 'ocean':
             pill = radius == h/2
             self._scene.scenery(p, w, h, theme, pill, False,layout)
-            if not pill:
+            if not pill and not theme.get('scene_transparent'):
                 depth = layout.scenery_top if layout else h
                 self._scene.margins(p, w, depth, self._paint_snapshot['turn']['tool_active'])
             return
+        if theme.get('scene_transparent'):
+            return skin_scene.transparent_backdrop(p, w, h, theme, radius == h/2)
         if theme['shell'] != 'paper' or radius != 16:
             skin_art.shell(p, w, h, radius, theme)
             return
@@ -395,7 +397,7 @@ class HUDPainting:
         width = self._badge_width(narrow)
         height = 20 if narrow else 22 if inline else 28
         rect = QRectF(left, cy-height/2, width, height)
-        theme = self._active_theme()
+        theme = self._frame_theme()
         color = probe_ink(self.composer_background, state) if inline else self._lamp_color(state, theme)
         p.save()
         p.setRenderHint(QPainter.Antialiasing, theme['shell'] != 'forest')
@@ -474,6 +476,10 @@ class HUDPainting:
             lines.append(f"已配对输出  {turn['timed_output']:,} Token  /  {short_duration(turn['generation_ms'])}")
             lines.append('按可观测生成区间估算，排除各次首包等待')
         else:
+            if turn.get('estimate_tokens') and turn.get('basis') == 'model':
+                lines.append(f"首批后增量  {turn['estimate_tokens']:,} Token  /  {short_duration(turn['estimate_ms'])}")
+            elif turn.get('estimate_ms') and turn.get('basis') == 'model':
+                lines.append('生成记录不足，按非工具耗时估算' + '  ·  ' + short_duration(turn['estimate_ms']))
             lines.append('仍含网络及调度时间')
         return '\n'.join(lines)
 
@@ -983,7 +989,7 @@ class HUDPainting:
                 font.setPixelSize(font.pixelSize()-1)
         p.setFont(font)
         p.setPen(_qcolor(theme['accent'], 200) if theme['shell']=='chamfer' else QColor(theme['muted']))
-        if theme['shell']=='forest':
+        if theme['shell']=='forest' and theme['dark']:
             p.setPen(QColor(theme['ink']))
             p.drawText(rect.translated(1,1), Qt.AlignVCenter | Qt.AlignLeft, HUD_NAME)
             p.setPen(QColor(theme['fg']))
@@ -1290,7 +1296,7 @@ class HUDPainting:
     def _paint_trend(self, p, box, samples, theme, *, show_latest):
         """按所选测速方式绘制已结束轮次，默认选中最新一轮。"""
         p.save()
-        if theme['shell']=='industrial':
+        if theme['shell']=='industrial' and not theme.get('scene_transparent'):
             steam.paper(p,box)
         else:
             skin_art.tile(p, box, theme, _qcolor(theme['tile'], theme['tile_alpha']), slot=2)
@@ -1316,7 +1322,7 @@ class HUDPainting:
             right -= 16
             top += 3
             bottom -= 7
-            steam.recorder_axes(p, QRectF(left, top, right-left, bottom-top), samples, floor, ceiling)
+            steam.recorder_axes(p, QRectF(left, top, right-left, bottom-top), samples, floor, ceiling, dark=theme['dark'])
         step = (right - left) / max(1, len(samples) - 1)
         first_x = left if len(samples) > 1 else (left + right)/2
         # 常驻仅显示轮数和峰值。悬停时显示所选轮的完整信息，纵轴与坐标不变。
@@ -1332,6 +1338,8 @@ class HUDPainting:
             tip = f"#{item.get('number', i+1)}  {stamp}".rstrip()
             if item['valid']:
                 basis = '综合吞吐' if item.get('basis') == 'total' else '模型均速 ≈'
+                if item.get('rate_method') == 'non_tool':
+                    basis = '耗时估算 ≈'
                 tip += f"\n{basis}  {item['rate']:.1f} tok/s\n输出 {compact_tokens(item.get('output_tokens'))}"
                 if item.get('duration_ms'):
                     tip += ' · ' + short_duration(item['duration_ms'])
@@ -1373,7 +1381,7 @@ class HUDPainting:
         latest = points[-1][0] if points else None
         if theme['shell']=='industrial':
             steam.recorder(p, runs, box, line_color, selected, hovering, latest,
-                           self._scene, samples[-1].get('provisional'))
+                           self._scene, samples[-1].get('provisional'), theme)
         elif theme['shell']=='forest':
             forest.fox_chart(p,runs,QRectF(left,top,right-left,bottom-top),line_color,theme,selected,hovering,latest,self._scene)
         elif theme['shell']=='cosmos':
@@ -1476,7 +1484,7 @@ class HUDPainting:
         name = fm.elidedText(model, Qt.ElideMiddle, name_w)
         name_box = QRectF(left, bar.top()+3, name_w, 19)
         p.setPen(QColor(theme['fg']))
-        if theme['shell']=='forest':
+        if theme['shell']=='forest' and theme['dark']:
             p.setPen(QColor(theme['ink']))
             p.drawText(name_box.translated(1,1), Qt.AlignLeft | Qt.AlignVCenter, name)
             p.setPen(QColor(theme['fg']))
@@ -1665,7 +1673,8 @@ class HUDPainting:
             ratio=session.get('cache_hit_percent')
             ratio=ratio/100 if ratio is not None else None
             plate=QRectF(180,y+4,w-196,54)
-            steam.plate(p,plate,theme,None)
+            if not theme.get('scene_transparent'):
+                steam.plate(p,plate,theme,None)
             p.setFont(self._font(11,bold=True))
             p.setPen(QColor(theme['fg']))
             p.drawText(QRectF(184,y+6,75,19),Qt.AlignCenter,self.ui('缓存命中'))

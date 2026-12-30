@@ -192,7 +192,9 @@ class _ChatPickerDialog(QWidget):
         self.setAttribute(Qt.WA_DeleteOnClose, True)
         self._theme = theme
         self.ui = parent.ui
-        self._sessions = list(sessions)
+        # 只调整手选列表，不把列表顺序当作自动绑定证据。
+        self._candidates = parent.ambiguous_ids if follow else set()
+        self._sessions = sorted(sessions, key=lambda row: row['id'] not in self._candidates)
         self._durable = {ident: dict(name=name) for ident, name in parent.durable_sessions.items()}
         for ident in parent.ipc.get('durable_ids', ()):
             self._durable.setdefault(ident, dict(name=ident[:8]))
@@ -318,6 +320,8 @@ class _ChatPickerDialog(QWidget):
                 continue
             if durable:
                 caption = self.ui('Durable · 只读') + '  ·  ' + short
+            elif ident in self._candidates:
+                caption = self.ui('同名候选') + '  ·  ' + short + '…' + ident[-8:]
             else:
                 caption = short + (self.ui('  · 当前') if ident == self._current else '')
             if project and project != name:
@@ -487,8 +491,55 @@ class _ScrollableSettings(QDialog):
         self.activateWindow()
 
 
+class SceneRestartDialog(_ScrollableSettings):
+    """只由用户在全局主题子菜单中点击具体主题打开。"""
+
+    def __init__(self, hud, scene):
+        super().__init__(hud, 362, 18, 12)
+        self.scene = scene
+        host = hud.host or {}
+        self.target = (host.get('pid'),host.get('hwnd'))
+        theme = hud._active_theme()
+        self.setWindowTitle('重启 Codex')
+        self.setStyleSheet(self.scroll_style(theme) + f"""
+            QDialog {{background:{theme['surface']};{dialog_edge(theme)}}}
+            QLabel {{font:13px 'Microsoft YaHei UI';color:{theme['fg']}}}
+            QLabel#title {{font-size:16px;font-weight:600;color:{theme['accent']}}}
+        """ + control_styles(theme))
+        title = QLabel('已选择星空典藏' if scene == 'cosmos' else '已选择海洋世界')
+        title.setObjectName('title')
+        self.body.addWidget(title)
+        self.status = QLabel('请先保存工作。现在重启 Codex 应用主题？')
+        self.status.setWordWrap(True)
+        self.body.addWidget(self.status)
+        self.transparent_box = ThemeCheckBox('浮窗背景透明')
+        self.transparent_box.setCursor(Qt.PointingHandCursor)
+        self.transparent_box.setMinimumHeight(24)
+        self.transparent_box.setChecked(hud.display_options.get('scene_transparent', True))
+        self.transparent_box.clicked.connect(lambda checked: hud._set_scene_option('scene_transparent', checked))
+        self.body.addWidget(self.transparent_box, 0, Qt.AlignLeft)
+        later = QPushButton('稍后')
+        later.setDefault(True)
+        later.clicked.connect(self.reject)
+        self.footer.addWidget(later)
+        self.footer.addStretch()
+        restart = QPushButton('重启 Codex')
+        restart.setObjectName('done')
+        restart.setAutoDefault(False)
+        restart.clicked.connect(self.restart)
+        self.footer.addWidget(restart)
+
+    def restart(self):
+        error = self.hud.scene_restart.start(self.scene, self.target)
+        if error:
+            self.ui.set(self.status,error)
+            self.adjustSize()
+            return
+        self.accept()
+
+
 class ScenePaletteDialog(_ScrollableSettings):
-    """Optional, user-initiated native appearance handoff for the current scene."""
+    """Only opened from the global theme menu."""
 
     def __init__(self, hud, restore=False):
         super().__init__(hud, 468 if hud.ui.en else 418, 18, 12)
@@ -514,14 +565,6 @@ class ScenePaletteDialog(_ScrollableSettings):
             self.body.addWidget(reason)
         if not restore:
             self.add_colors()
-        note = QLabel('将恢复备份中的明暗模式、配色和已记录的对比度，覆盖这些项目后来的修改。' if restore else
-                      '将备份原配色和对比度，应用推荐配色与明暗模式，关闭窗口透明效果。保留无障碍设置。')
-        note.setWordWrap(True)
-        self.body.addWidget(note)
-        warning = QLabel('请先保存工作。将向 Codex 发送 Ctrl+Q 退出，可能中断任务。')
-        warning.setObjectName('status')
-        warning.setWordWrap(True)
-        self.body.addWidget(warning)
         self.status = QLabel()
         self.status.setProperty('collapseEmpty', True)
         self.status.hide()
@@ -530,25 +573,21 @@ class ScenePaletteDialog(_ScrollableSettings):
         self.body.addWidget(self.status)
         if not restore:
             self.add_manual_options()
-        later = QPushButton('稍后')
-        later.clicked.connect(self.reject)
-        later.setDefault(True)
-        self.footer.addWidget(later)
+        close = QPushButton('关闭')
+        close.clicked.connect(self.reject)
+        close.setDefault(True)
+        self.footer.addWidget(close)
         self.footer.addStretch()
-        apply = QPushButton('恢复原配色并重启 Codex' if restore else
-                            '重新应用并重启 Codex' if problem else '应用配色并重启 Codex')
+        apply = QPushButton('恢复原配色' if restore else '应用配色')
         apply.setObjectName('done')
         apply.setAutoDefault(False)
-        apply.clicked.connect(self.restart)
+        apply.clicked.connect(self.apply_palette)
         self.footer.addWidget(apply)
 
-    def restart(self):
-        error = self.hud.scene_restart.start(self.skin, int(self.winId()))
-        if error:
-            self.ui.set(self.status, error)
-            return
-        self.accept()
-        self.hud._theme_message('正在等待 Codex 退出。')
+    def apply_palette(self):
+        self.hud.set_global_view(self.skin or 'off', interactive=True, restore_backup=self.skin is None)
+        if self.hud.scene_restart.problem:
+            self.ui.set(self.status, self.hud.scene_restart.problem)
 
     def add_colors(self):
         self.background = QLabel()
@@ -577,11 +616,6 @@ class ScenePaletteDialog(_ScrollableSettings):
             self.body.addWidget(path)
 
     def add_manual_options(self):
-        self.mute = ThemeCheckBox('此场景不再提示')
-        self.mute.setChecked(self.skin in self.hud.display_options.get('hidden_scene_tips', []))
-        self.mute.toggled.connect(self.toggle_tip)
-        self.body.addWidget(self.mute)
-
         manual = QHBoxLayout()
         manual.addWidget(QLabel('手动设置'))
         manual.addStretch()
@@ -611,18 +645,6 @@ class ScenePaletteDialog(_ScrollableSettings):
             self.accept()
         else:
             self.ui.set(self.status, '请手动打开 Codex 设置 → 外观。')
-
-    def toggle_tip(self, checked):
-        previous = self.hud.display_options.get('hidden_scene_tips', [])
-        hidden = [name for name in previous if name != self.skin]
-        if checked:
-            hidden.append(self.skin)
-        self.hud.display_options['hidden_scene_tips'] = hidden
-        if not self.hud.save_preferences():
-            self.hud.display_options['hidden_scene_tips'] = previous
-            with QSignalBlocker(self.mute):
-                self.mute.setChecked(self.skin in previous)
-            self.ui.set(self.status, '保存失败，设置未更改')
 
 
 class QuotaGuardDialog(_ScrollableSettings):
@@ -1203,6 +1225,7 @@ class DisplayDialog(_ScrollableSettings):
 
     def reset(self):
         self.hud.display_options = display_options()
+        self.hud._sync_scene_transparency()
         self.hud.select_rate()
         self.apply()
 
@@ -1446,10 +1469,19 @@ class DialogActions:
         if accepted and not self.closed:
             self.close(manual=True)
 
+    def _sync_scene_transparency(self):
+        # 对话框非模态，打开期间右键菜单和恢复默认值也能改变同一项。
+        if self.restart_dialog:
+            self.restart_dialog.transparent_box.setChecked(self.display_options.get('scene_transparent', True))
+        self._refresh_acrylic()
+        self.update()
+
     def _set_scene_option(self, key, checked):
         self.display_options[key] = checked
         self.save_preferences()
-        if self.global_view:
+        if key == 'scene_transparent':
+            self._sync_scene_transparency()
+        elif self.global_view:
             self._sync_global_view()
 
     def _sky_location(self):
@@ -1505,16 +1537,14 @@ class DialogActions:
                 self._sync_global_view()
         dialog.deleteLater()
 
+    def _choose_global_theme(self, scene):
+        if self.set_global_view(scene, interactive=True) and scene in ('cosmos','ocean'):
+            self.restart_dialog = SceneRestartDialog(self,scene)
+            self.restart_dialog.show_beside_hud(bottom=False)
+
     def _show_scene_palette(self, *, restore=False):
         if not self.global_view and not restore:
             return
-        if self.scene_restart.checking:
-            self._theme_message('正在验证重启后的配色。')
-            return
-        self.scene_restart.deferred = False
-        self._offer_palette = False
-        self._theme_hint.hide()
-        self._scene_hints.add(self.global_theme)
         self._theme_check_at = 0
         if self.palette_dialog:
             self.palette_dialog.deleteLater()
@@ -1569,20 +1599,34 @@ class DialogActions:
                 option.setCheckable(True)
                 option.setChecked(self.global_theme == key)
                 group.addAction(option)
-                option.triggered.connect(lambda checked=False, scene=key: self.set_global_view(scene, interactive=True))
-            if self.global_view:
+                option.triggered.connect(lambda checked=False, scene=key: self._choose_global_theme(scene))
+            status = self._scene_status()
+            if status:
                 scenes.addSeparator()
-                scenes.addAction(self._scene_status()).setEnabled(False)
+                label = scenes.addAction(status)
+                label.setEnabled(False)
+                if self.scene_restart.problem:
+                    label.setToolTip(self.ui(self.scene_restart.problem))
+            if self.global_view:
                 if self.global_theme == 'cosmos' and self.global_view.balance:
                     scenes.addAction('已启用星空边缘校色').setEnabled(False)
                 scenes.addAction('全局主题配色…').triggered.connect(self._show_scene_palette)
-            if (self.meter.data / BACKUP).is_file():
+            if (self.meter.data / BACKUP).is_file() and not self.scene_restart.managed:
                 scenes.addAction('恢复原配色…').triggered.connect(lambda: self._show_scene_palette(restore=True))
             if self.global_view:
-                motion = scenes.addAction('全局动效')
-                motion.setCheckable(True)
-                motion.setChecked(self.display_options.get('global_motion', True))
-                motion.triggered.connect(lambda checked: self._set_scene_option('global_motion', checked))
+                for key, label in (('scene_transparent','浮窗背景透明'), ('global_motion','全局动效')):
+                    option = scenes.addAction(label)
+                    option.setCheckable(True)
+                    option.setChecked(self.display_options.get(key, True))
+                    option.triggered.connect(lambda checked, name=key: self._set_scene_option(name, checked))
+                performance = scenes.addMenu('性能模式')
+                modes = QActionGroup(performance)
+                for key,label in (('quality','高画质'),('balanced','平衡（默认）'),('eco','节能')):
+                    option = performance.addAction(label)
+                    option.setCheckable(True)
+                    option.setChecked(self.display_options.get('scene_quality','balanced') == key)
+                    modes.addAction(option)
+                    option.triggered.connect(lambda checked, mode=key: self._set_scene_option('scene_quality',mode))
             if self.global_view and self.global_theme == 'cosmos':
                 for key, label, default in (('sky_lines','显示星座连线',True), ('sky_labels','显示星座名称',False)):
                     toggle = scenes.addAction(label)

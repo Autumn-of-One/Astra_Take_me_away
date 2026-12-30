@@ -16,7 +16,9 @@ def observe(hud, root):
     dialog = hud.settings_dialog
     encoder = bool(local_encoder())
     backend, command = capture_command()
-    capture = backend == 'bundled' and Path(command[0]).is_file()
+    capture = backend in ('bundled', 'rust') and Path(command[0]).is_file()
+    if release.RUST_CAPTURE:
+        capture = capture and backend == 'rust' and Path(command[0]).with_name('AstraCapture.exe').is_file()
     modelbank = callable(modelbank_pipe.browser_paths)
 
     def choose(box, value):
@@ -54,6 +56,8 @@ def observe(hud, root):
                 if button.isVisible() and button.isEnabled():
                     QTest.mouseClick(button, Qt.LeftButton)
         state = dict(pid=os.getpid(), version=release.VERSION, capture=capture, modelbank=modelbank,
+                     capture_backend=hud.capture_diagnostic.get('backend'),
+                     capture_state=hud.capture_diagnostic.get('state'),
                      language=hud.language, beta=hud.beta_updates, pending_probe=hud.install_reason, status=dialog.status.text(), available=hud.update_available, theme=hud.skin,
                      working=dialog.working, installer=dialog.install.isVisible(), encoder=encoder,
                      dubias=(TOOLS/'rerank.dll').is_file() and (TOOLS/'shared_detector.bin').is_file(), visible=dialog.isVisible(),

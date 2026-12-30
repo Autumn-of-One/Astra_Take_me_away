@@ -1,12 +1,15 @@
-"""Opt-in Windows desktop palette switch. No writes until the selected host exits."""
+"""Reversible desktop colors and an independent, user-triggered Codex restart."""
 from copy import deepcopy
+from concurrent.futures import Future
 import ctypes
 from ctypes import wintypes as W
 import json
 import os
 import re
+import threading
 import time
 import tomllib
+import uuid
 
 from PySide6.QtCore import QIODevice, QSaveFile, QTimer
 
@@ -102,7 +105,7 @@ def _render(raw, document, changes):
 class PaletteChange:
     """Keep the original mode and each affected palette across repeated switches."""
 
-    def __init__(self, home, data, scene):
+    def __init__(self, home, data, scene, *, automatic=False):
         self.path = home / 'config.toml'
         self.backup = data / BACKUP
         self.scene = scene  # None restores the previous appearance.
@@ -111,11 +114,54 @@ class PaletteChange:
             raise ValueError
         self.original = self.backup.read_bytes() if self.backup.exists() else None
         self.saved = json.loads(self.original) if self.original is not None else {}
+        self.automatic = automatic
+        self.last = {}
         if self.original is not None:
+            if not isinstance(self.saved, dict):
+                raise ValueError
+            if '_astra' in self.saved:
+                session = self.saved.pop('_astra')
+                if not isinstance(session, dict) or session.get('path') != str(self.path.resolve()):
+                    raise ValueError
+                self.last = session.get('applied')
+                _check_fields(self.last)
+                self.automatic = True
             _check_fields(self.saved)
         if scene is None and not self.saved:
             raise ValueError
+        if self.automatic and self.saved and not self.last:
+            # 旧版备份没有写后快照。只恢复仍等于旧预设的字段。
+            desktop = tomllib.loads(self.path.read_text('utf-8-sig')).get('desktop', {})
+            if not isinstance(desktop, dict):
+                raise ValueError
+            for table, name in zip(TABLES, ('cosmos','ocean')):
+                if table not in self.saved:
+                    continue
+                colors = PALETTES[name].copy()
+                mode = colors.pop('variant')
+                colors.update(accentSource='custom', opaqueWindows=True)
+                if name == 'ocean':
+                    colors.update(surface='#D5F7FC', ink='#0D2A3F', accent='#065C8C')
+                self.last[table] = colors
+                if desktop.get(MODE) == mode:
+                    self.last[MODE] = mode
+            self.last.setdefault(MODE, self.saved[MODE])
         self._prepare(self.path.read_bytes())
+
+    def _retain_edits(self, desktop):
+        # 只接管上次由 Astra 写入的字段。用户后来修改的值成为新的恢复值。
+        if not self.last:
+            return
+        if desktop.get(MODE) != self.last[MODE]:
+            self.saved[MODE] = desktop.get(MODE)
+        for name in TABLES:
+            current = desktop.get(name, {})
+            if not isinstance(current, dict):
+                raise ValueError
+            for field, value in self.last.get(name, {}).items():
+                if current.get(field) != value and field in self.saved.get(name, {}):
+                    self.saved[name][field] = current.get(field)
+        _check_fields(self.saved)
 
     def differences(self):
         """Read back only affected fields. Never include config values or parser errors in notices."""
@@ -142,6 +188,7 @@ class PaletteChange:
         desktop = document.get('desktop', {})
         if not isinstance(desktop, dict):
             raise ValueError
+        self._retain_edits(desktop)
         if self.scene is None:
             self.expected = self.saved
             return _render(raw, document, self.expected)
@@ -168,7 +215,24 @@ class PaletteChange:
         if self.path.is_symlink() or (self.backup.read_bytes() if self.backup.exists() else None) != self.original:
             raise ValueError
         if self.scene is not None:
-            write_json_atomic(self.backup, self.saved)
+            backup = self.saved.copy()
+            if self.automatic:
+                backup['_astra'] = dict(path=str(self.path.resolve()), applied={**self.last, **self.expected})
+            write_json_atomic(self.backup, backup)
+        self._write(raw, result)
+        if self.scene is None and not self.differences():
+            self.backup.unlink()
+        return raw != result
+
+    def reassert(self):
+        # 客户端退出时可能将旧颜色写回。只重放刚确认的颜色，不改最初备份。
+        raw = self.path.read_bytes()
+        document = tomllib.loads(raw.decode('utf-8-sig'))
+        self._write(raw, _render(raw, document, self.expected))
+
+    def _write(self, raw, result):
+        if self.path.is_symlink():
+            raise ValueError
         if raw != result:
             output = QSaveFile(str(self.path))
             if not output.open(QIODevice.WriteOnly):
@@ -178,47 +242,265 @@ class PaletteChange:
                 raise OSError
             if not output.commit():
                 raise OSError
-        if self.scene is None and not self.differences():
-            self.backup.unlink()
 
 
-class _KeyboardInput(ctypes.Structure):
-    _fields_ = [('wVk', W.WORD), ('wScan', W.WORD), ('dwFlags', W.DWORD),
-                ('time', W.DWORD), ('dwExtraInfo', ctypes.c_size_t)]
+_CLSID_UIA8 = '{E22AD333-B25F-460C-83D0-0581107395C9}'
+_IID_UIA = '{30CBE57D-D9D0-452A-AB13-7AC5AC4825EE}'
+_IID_EXPAND = '{619BE086-1F4E-4EE4-BAFA-210128738730}'
+_IID_INVOKE = '{FB377FBE-8EA6-46D5-9C73-6499642D3059}'
+_UIA_EXPAND_ID = 10005
+_UIA_INVOKE_ID = 10000
+_TREE_DESCENDANTS = 4
+_TREE_CHILDREN = 2
+_MENU, _MENU_BAR, _MENU_ITEM = 50009, 50010, 50011
+_FILE_MENUS = {
+    '文件', '檔案', 'File', 'Datei', 'Fichier', 'Archivo', 'Arquivo', 'Bestand',
+    'ファイル', '파일', 'Файл',
+}
+_QUIT_PREFIXES = ('quit ', 'exit ', '退出 ', '結束 ', '終了 ', '종료 ', 'выйти ', 'sair ',
+                  'quitter ', 'beenden ', 'salir ', 'afsluiten ')
 
 
-class _InputData(ctypes.Union):
-    # INPUT's union is sized by MOUSEINPUT, including its pointer-aligned last field.
-    _fields_ = [('ki', _KeyboardInput), ('mouse', W.BYTE * (32 if ctypes.sizeof(W.HWND) == 8 else 24))]
+class _Guid(ctypes.Structure):
+    _fields_ = [('data1', W.DWORD), ('data2', W.WORD), ('data3', W.WORD), ('data4', ctypes.c_ubyte * 8)]
+
+    @classmethod
+    def parse(cls, text):
+        value = cls()
+        ctypes.memmove(ctypes.byref(value), uuid.UUID(text).bytes_le, 16)
+        return value
 
 
-class _Input(ctypes.Structure):
-    _anonymous_ = ('data',)
-    _fields_ = [('type', W.DWORD), ('data', _InputData)]
+def _call(ptr, index, argtypes, restype=ctypes.c_long, *args):
+    vtable = ctypes.cast(ptr, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p)))[0]
+    prototype = ctypes.WINFUNCTYPE(restype, ctypes.c_void_p, *argtypes)
+    return prototype(vtable[index])(ptr, *args)
 
 
-class _GuiThreadInfo(ctypes.Structure):
-    _fields_ = [('cbSize', W.DWORD), ('flags', W.DWORD), ('hwndActive', W.HWND),
-                ('hwndFocus', W.HWND), ('hwndCapture', W.HWND), ('hwndMenuOwner', W.HWND),
-                ('hwndMoveSize', W.HWND), ('hwndCaret', W.HWND), ('rcCaret', W.RECT)]
+def _release(ptr):
+    if ptr:
+        try:
+            _call(ptr, 2, [])
+        except (OSError, ValueError):
+            pass
+
+
+def _create_uia():
+    ole32 = ctypes.windll.ole32
+    ole32.CoCreateInstance.argtypes = [ctypes.POINTER(_Guid), ctypes.c_void_p, W.DWORD,
+                                       ctypes.POINTER(_Guid), ctypes.POINTER(ctypes.c_void_p)]
+    ole32.CoCreateInstance.restype = ctypes.c_long
+    out = ctypes.c_void_p()
+    clsid, iid = _Guid.parse(_CLSID_UIA8), _Guid.parse(_IID_UIA)
+    result = ole32.CoCreateInstance(ctypes.byref(clsid), None, 1, ctypes.byref(iid), ctypes.byref(out))
+    if result or not out.value:
+        raise OSError('UIA unavailable')
+    return out
+
+
+def _element_from_handle(uia, hwnd):
+    out = ctypes.c_void_p()
+    result = _call(uia, 6, [W.HWND, ctypes.POINTER(ctypes.c_void_p)], ctypes.c_long,
+                   W.HWND(hwnd), ctypes.byref(out))
+    if result or not out.value:
+        raise OSError('Codex window unavailable')
+    return out
+
+
+class _IntVariant(ctypes.Structure):
+    # UIA_ControlTypePropertyId 使用 VT_I4，VARIANT 在 Win64 上共 24 字节。
+    _fields_ = [('vt', W.WORD), ('reserved', W.WORD * 3), ('value', W.LONG),
+                ('padding', ctypes.c_byte * (2 * ctypes.sizeof(ctypes.c_void_p) - 4))]
+
+
+def _control_condition(uia, kind):
+    out = ctypes.c_void_p()
+    result = _call(uia, 23, [ctypes.c_int, _IntVariant, ctypes.POINTER(ctypes.c_void_p)],
+                   ctypes.c_long, 30003, _IntVariant(vt=3, value=kind), ctypes.byref(out))
+    if result or not out.value:
+        raise OSError('UIA condition unavailable')
+    return out
+
+
+def _element_name(element):
+    out = ctypes.c_void_p()
+    result = _call(element, 23, [ctypes.POINTER(ctypes.c_void_p)], ctypes.c_long, ctypes.byref(out))
+    if result or not out.value:
+        return ''
+    try:
+        return ctypes.wstring_at(out.value)
+    finally:
+        ctypes.windll.oleaut32.SysFreeString(out)
+
+
+def _find_all(root, condition, scope):
+    out = ctypes.c_void_p()
+    result = _call(root, 6, [ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)],
+                   ctypes.c_long, scope, condition, ctypes.byref(out))
+    if result or not out.value:
+        return []
+    elements = []
+    try:
+        count = ctypes.c_int()
+        if _call(out, 3, [ctypes.POINTER(ctypes.c_int)], ctypes.c_long, ctypes.byref(count)):
+            return []
+        for index in range(count.value):
+            element = ctypes.c_void_p()
+            if not _call(out, 4, [ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)], ctypes.c_long,
+                         index, ctypes.byref(element)) and element.value:
+                elements.append(element)
+    finally:
+        _release(out)
+    return elements
+
+
+def _pattern(element, pattern_id, iid_text):
+    raw = ctypes.c_void_p()
+    result = _call(element, 16, [ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)], ctypes.c_long,
+                   pattern_id, ctypes.byref(raw))
+    if result or not raw.value:
+        return None
+    try:
+        iid, ptr = _Guid.parse(iid_text), ctypes.c_void_p()
+        result = _call(raw, 0, [ctypes.POINTER(_Guid), ctypes.POINTER(ctypes.c_void_p)],
+                       ctypes.c_long, ctypes.byref(iid), ctypes.byref(ptr))
+        return ptr if not result and ptr.value else None
+    finally:
+        _release(raw)
+
+
+def _expand(element):
+    pattern = _pattern(element, _UIA_EXPAND_ID, _IID_EXPAND)
+    if not pattern:
+        return False
+    try:
+        return _call(pattern, 3, []) == 0
+    finally:
+        _release(pattern)
+
+
+def _collapse(element):
+    pattern = _pattern(element, _UIA_EXPAND_ID, _IID_EXPAND)
+    if not pattern:
+        return
+    try:
+        _call(pattern, 4, [])
+    finally:
+        _release(pattern)
+
+
+def _invoke(element, allowed):
+    pattern = _pattern(element, _UIA_INVOKE_ID, _IID_INVOKE)
+    if not pattern:
+        return False
+    try:
+        return allowed() and _call(pattern, 3, []) == 0
+    finally:
+        _release(pattern)
+
+
+def _integer(element, slot):
+    value = ctypes.c_int()
+    if _call(element, slot, [ctypes.POINTER(ctypes.c_int)], ctypes.c_long, ctypes.byref(value)):
+        raise OSError('UIA property unavailable')
+    return value.value
+
+
+def _usable(element, pid, kind):
+    # CurrentProcessId / CurrentControlType / CurrentIsEnabled / CurrentIsOffscreen
+    return (_integer(element, 20) == pid and _integer(element, 21) == kind
+            and _integer(element, 28) and not _integer(element, 38))
+
+
+def _is_quit(item):
+    name = ' '.join(item.replace('&', '').casefold().split())
+    name = re.sub(r'\s*ctrl\s*\+\s*q$', '', name).strip()
+    return any(name == prefix + app for prefix in _QUIT_PREFIXES for app in ('chatgpt','codex'))
+
+
+def _quit_from_file(root, find, allowed):
+    # 限定在应用菜单栏内的唯一「文件」项，不对文档、按钮或快捷键说明执行操作。
+    files = [item for bar in find(root, _MENU_BAR)
+             for item in find(bar, _MENU_ITEM, _TREE_CHILDREN)
+             if _element_name(item).strip() in _FILE_MENUS]
+    if len(files) != 1 or not allowed() or not _expand(files[0]):
+        return False
+    file = files[0]
+    invoked = False
+    try:
+        for delay in (.10, .20, .30):
+            time.sleep(delay)
+            if not allowed():
+                return False
+            # 支持直接挂在文件项的子菜单以及独立、明确命名的文件弹出菜单。
+            items = find(file, _MENU_ITEM)
+            if not items:
+                menus = [m for m in find(root, _MENU) if _element_name(m).strip() in _FILE_MENUS]
+                if len(menus) == 1:
+                    items = find(menus[0], _MENU_ITEM, _TREE_CHILDREN)
+            targets = [item for item in items if _is_quit(_element_name(item))]
+            if len(targets) > 1:
+                return False
+            if targets:
+                invoked = _invoke(targets[0], allowed)
+                return invoked
+        return False
+    finally:
+        if not invoked and allowed():
+            _collapse(file)
+
+
+def _check_launch_target():
+    item = ctypes.c_void_p()
+    if windows_dll('shell32').SHParseDisplayName(LAUNCH_TARGET, None, ctypes.byref(item), 0, None):
+        raise OSError('Codex launcher unavailable')
+    windows_dll('ole32').CoTaskMemFree(item)
+
+
+def quit_codex(hwnd, pid, allowed):
+    """工作线程内创建、使用和释放 UIA 对象，不跨线程传递 COM 指针。"""
+    if os.name != 'nt' or not hwnd:
+        return False
+    ole32 = ctypes.windll.ole32
+    if ole32.CoInitializeEx(None, 0) not in (0, 1):
+        return False
+    uia = root = None
+    elements = []
+    try:
+        _check_launch_target()
+        uia = _create_uia()
+        root = _element_from_handle(uia, hwnd)
+
+        def find(parent, kind, scope=_TREE_DESCENDANTS):
+            condition = _control_condition(uia, kind)
+            try:
+                nodes = _find_all(parent, condition, scope)
+                elements.extend(nodes)
+                return [node for node in nodes if _usable(node, pid, kind)]
+            finally:
+                _release(condition)
+
+        return _quit_from_file(root, find, allowed)
+    finally:
+        for element in elements:
+            _release(element)
+        _release(root)
+        _release(uia)
+        ole32.CoUninitialize()
 
 
 class UnsafeFocus(OSError):
-    """Do not redirect keystrokes after a focus change or conflicting input."""
+    """Do not request exit when the target window cannot accept its Quit menu."""
 
 
 class CodexProcess:
     """Pin the actual process, not its reusable PID or a window title."""
     def __init__(self, host):
+        self.cancelled = threading.Event()
         self.hwnd = W.HWND(host['hwnd'])
         self.pid = host['pid']
         self.kernel = windows_dll('kernel32')
         self.user = windows_dll('user32')
-        self.user.GetForegroundWindow.restype = W.HWND
-        self.user.GetAncestor.restype = W.HWND
-        self.user.GetAsyncKeyState.restype = W.SHORT
-        self.user.SendInput.argtypes = [W.UINT, ctypes.POINTER(_Input), ctypes.c_int]
-        self.user.SendInput.restype = W.UINT
         self.kernel.OpenProcess.restype = W.HANDLE
         self.handle = W.HANDLE(self.kernel.OpenProcess(0x101000, False, self.pid))
         if not self.handle:
@@ -242,53 +524,29 @@ class CodexProcess:
         if owner.value != self.pid or not self.user.IsWindowVisible(self.hwnd) or self.exited():
             raise OSError
 
-    def _check_keys(self):
-        # Mouse buttons, Shift, Ctrl, Alt, Windows keys and Q must all be up.
-        if any(self.user.GetAsyncKeyState(vk) & 0x8000 for vk in (1,2,4,16,17,18,91,92,81)):
-            raise UnsafeFocus
-
-    def request_exit(self, source=None):
-        # Resolve the registered launch target on Qt's COM-initialized UI thread before closing.
-        item = ctypes.c_void_p()
-        if windows_dll('shell32').SHParseDisplayName(LAUNCH_TARGET, None, ctypes.byref(item), 0, None):
-            raise OSError
-        windows_dll('ole32').CoTaskMemFree(item)
+    def request_exit(self, deadline):
         self._verify_window()
         user = self.user
         if user.IsIconic(self.hwnd) or not user.IsWindowEnabled(self.hwnd):
             raise UnsafeFocus
-        self._check_keys()
-        current = user.GetForegroundWindow()
-        if current != self.hwnd.value:
-            # Transfer focus only from the exact confirmation dialog that the user clicked.
-            if not source or current != source or not user.SetForegroundWindow(self.hwnd):
-                raise UnsafeFocus
-            # Cross-thread activation is asynchronous. Let the target handle it before checking focus.
-            if not user.SendMessageTimeoutW(self.hwnd, 0, 0, 0, 0x0002, 150, None):  # WM_NULL
-                raise UnsafeFocus
+        result = Future()
 
-        # Closing a Codex window can leave the app running in the tray. Use Quit once.
-        keys = (_Input * 4)()
-        for event, vk, flags in zip(keys, (17,81,81,17), (0,0,2,2)):
-            event.type = 1  # INPUT_KEYBOARD
-            event.ki.wVk = vk
-            event.ki.dwFlags = flags
-        info = _GuiThreadInfo(ctypes.sizeof(_GuiThreadInfo))
-        self._verify_window()
-        if (not user.GetGUIThreadInfo(0, ctypes.byref(info)) or info.flags & 0x1e
-                or info.hwndActive != self.hwnd.value or not info.hwndFocus
-                or user.GetAncestor(W.HWND(info.hwndFocus), 2) != self.hwnd.value):
-            raise UnsafeFocus
-        self._check_keys()
-        if user.GetForegroundWindow() != self.hwnd.value:
-            raise UnsafeFocus
-        sent = user.SendInput(4, keys, ctypes.sizeof(_Input))
-        if sent != 4:
-            # Release only keys left down by a partial insertion. Never retry the chord.
-            if sent:
-                releases = (_Input * 2)(keys[2], keys[3]) if sent == 2 else (_Input * 1)(keys[3])
-                user.SendInput(len(releases), releases, ctypes.sizeof(_Input))
-            raise OSError
+        def allowed():
+            owner = W.DWORD()
+            user.GetWindowThreadProcessId(self.hwnd, ctypes.byref(owner))
+            return (owner.value == self.pid and user.IsWindowVisible(self.hwnd)
+                    and user.IsWindowEnabled(self.hwnd) and not user.IsIconic(self.hwnd)
+                    and not self.cancelled.is_set() and time.monotonic() < deadline)
+
+        def request():
+            try:
+                result.set_result(quit_codex(self.hwnd.value, self.pid, allowed))
+            except (OSError, ValueError, ctypes.ArgumentError) as error:
+                result.set_exception(error)
+
+        # 即使 UIA 提供方无响应，也不能阻塞 Qt 或让超时后的任务再点退出。
+        threading.Thread(target=request, name='astra-quit-menu', daemon=True).start()
+        return result
 
     def exited(self):
         result = self.kernel.WaitForSingleObject(self.handle, 0)
@@ -297,19 +555,47 @@ class CodexProcess:
         return result == 0
 
     def close(self):
+        self.cancelled.set()
         self.kernel.CloseHandle(self.handle)
 
 
 class SceneRestart:
     def __init__(self, hud):
         self.hud = hud
+        self.problem = ''
+        self.host_pid = None
+        self.pending_pid = None
+        self.checking = False
+        self.check_started = 0.
+        self.managed = False
+        self.applied = None
+        self.process = None
         self.timer = QTimer(hud)
         self.timer.timeout.connect(self.poll)
-        self.process = None
-        self.checking = False
+
+    def apply(self, scene):
+        """只写入或恢复配色，不控制 Codex 进程。"""
+        if not self.profile_matches():
+            raise ValueError
+        change = PaletteChange(self.hud.meter.home, self.hud.meter.data, scene, automatic=True)
+        changed = change.commit()
+        self.applied = change
+        self.managed = scene is not None
+        if change.differences():
+            raise ValueError
         self.problem = ''
-        self.new_host = None
-        self.deferred = False
+        self.checking = False
+        pid = (self.hud.host or {}).get('pid')
+        if pid:
+            self.host_pid = pid
+        if changed:
+            self.pending_pid = pid
+        return changed
+
+    def restore(self):
+        if not self.managed:
+            return False
+        return self.apply(None)
 
     def profile_matches(self):
         # The standalone launcher resolves CODEX_HOME or the migrated profile. Never guess
@@ -322,163 +608,118 @@ class SceneRestart:
         except (OSError, ValueError, KeyError, TypeError):
             return False
 
-    def start(self, scene, source=None):
+    def start(self, scene, target):
+        """仅在用户点击确认框内的重启按钮时请求一次正常退出。"""
         if self.process:
             return '正在等待 Codex 退出。'
-        if self.checking:
-            return '正在验证重启后的配色。'
         host = self.hud.host
-        if not host or not host.get('pid') or not host.get('hwnd') or not getattr(self.hud, 'resident', False):
+        if (not host or not all(target) or (host.get('pid'),host.get('hwnd')) != target
+                or not getattr(self.hud, 'resident', False)):
             return '请先打开 Codex 主窗口，再重试。'
         if (self.hud.capture_diagnostic.get('targets') or 0) > 1:
             return '请先保存工作并关闭其他 Codex 窗口。'
         if not self.profile_matches():
             return '配置目录与 Astra 启动时不一致。请重新打开 Astra 后再试。'
         try:
-            self.change = PaletteChange(self.hud.meter.home, self.hud.meter.data, scene)
-        except (ValueError, OSError):
-            return '无法安全读取配色或备份。请在 Codex 设置 → 外观中手动切换。'
+            if (self.hud.global_theme != scene or not self.applied or self.applied.scene != scene
+                    or self.applied.differences()):
+                raise ValueError
+        except (OSError, ValueError):
+            return '配色已变更，请重新选择主题。'
         try:
             self.process = CodexProcess(host)
-            self.process.request_exit(source)
+            self.deadline = time.monotonic() + 20
+            self.request = self.process.request_exit(self.deadline)
         except UnsafeFocus:
             self.stop()
-            return '未发送 Ctrl+Q。请松开按键，保持 Codex 在前台，再点一次。'
+            return '未找到 Codex 的退出菜单。请保持 Codex 窗口可见，再点一次。'
         except OSError:
             self.stop()
             return '无法请求 Codex 正常退出。请在 Codex 设置 → 外观中手动切换。'
         self.problem = ''
-        self.deferred = False
-        self.old_pid = host['pid']
-        self.deadline = time.monotonic() + 20
-        self.reminded = False
         self.timer.start(250)
         return None
 
     def stop(self):
         self.timer.stop()
-        self.checking = False
-        self.new_host = None
-        self.deferred = False
         if self.process:
             self.process.close()
             self.process = None
 
     def poll(self):
-        if self.checking:
-            self._wait_for_window()
-            return
         if not self.process:
             return
         try:
+            if not self.request.done() and time.monotonic() < self.deadline:
+                return
+            if not self.request.done() or not self.request.result():
+                self.stop()
+                self.problem = '未找到 Codex 的退出菜单。请保持 Codex 窗口可见，再点一次。'
+                return
             exited = self.process.exited()
             if not exited and time.monotonic() < self.deadline:
-                if not self.reminded and time.monotonic() >= self.deadline - 16:
-                    self.reminded = True
-                    self.hud._theme_message('正在等 Codex 退出。请查看退出确认框，或在 Codex 中手动退出。')
                 return
-        except OSError:
-            exited = False
+        except (OSError, ValueError, ctypes.ArgumentError):
+            self.stop()
+            self.problem = '无法请求 Codex 正常退出。请在 Codex 设置 → 外观中手动切换。'
+            return
         self.stop()
         if not exited:
-            self._fail('未确认 Codex 退出，配色未改。请检查退出快捷键后重试。')
+            self.problem = '未确认 Codex 退出。请保存工作并手动重启。'
             return
-        error = ''
+        # 退出时客户端可能写回旧色值。仅重放用户刚确认的配色，不覆盖其他配置。
         try:
-            if self.profile_matches():
-                self.change.commit()
-                error = self._config_error(reopened=False)
-            else:
-                error = '配置目录与 Astra 启动时不一致。请重新打开 Astra 后再试。'
+            if self.profile_matches() and self.applied.differences():
+                self.applied.reassert()
         except (OSError, ValueError):
-            error = '配色写入或备份失败。请检查配置文件的写入权限和备份。'
+            self.problem = '未能同步 Codex 配色，原备份已保留。'
         try:
             os.startfile(LAUNCH_TARGET)
         except OSError:
-            self._fail((error + '\n' if error else '') + '无法重新打开 Codex，请从开始菜单启动。')
-            return
-        if error:
-            self._fail(error)
-        elif self.change.scene is not None:
-            self.checking = True
-            self.hud._reset_scene_check()
-            self.deadline = time.monotonic() + 45
-            self.timer.start(500)
+            self.problem = '无法重新打开 Codex，请从开始菜单启动。'
 
-    def _config_error(self, *, reopened):
-        if not self.profile_matches():
-            return '配置目录与 Astra 启动时不一致。请重新打开 Astra 后再试。'
-        try:
-            changed = self.change.differences()
-        except (OSError, ValueError):
-            return '无法回读 config.toml。请检查文件是否存在且格式正确。'
-        if not changed:
-            return ''
-        reason = '重启后以下配置与写入时不同' if reopened else '保存后回读不一致'
-        return reason + ' · ' + ' / '.join(changed)
-
-    def _fail(self, reason):
-        self.stop()
-        if self.change.scene is not None and self.change.scene == self.hud.global_theme:
-            self.problem = reason
-            if self.hud.host and self.hud.visible and self.hud.app_active:
-                self.hud._show_scene_palette()
-                return
-            self.deferred = True
-        self.hud._theme_message(reason)
-
-    def _wait_for_window(self):
-        now = time.monotonic()
-        host = self.hud.host or {}
-        key = (host.get('pid'),host.get('hwnd'))
-        if now >= self.deadline:
-            if not self.new_host:
-                self._fail('未连接到重启后的 Codex 新窗口。请打开主窗口后重试。')
-            else:
-                self._fail(self._config_error(reopened=True) or
-                           '没有取得稳定的背景样本。请让对话区保持可见，避免遮挡或滚动。')
+    def follow(self, pid):
+        # 只在用户重开客户端后复用现有采样，切换对话或同进程窗口不算重启。
+        if not pid:
             return
-        if not all(key) or key[0] == self.old_pid or key == self.new_host:
-            return
-        try:
-            # Same package and live HWND checks as before restart, without a quit request.
-            process = CodexProcess(host)
-        except OSError:
-            return
-        process.close()
-        self.new_host = key
-        self.connected_at = now
-        self.matches = self.misses = 0
-        self.previous_mismatch = ()
-        self.hud._surface_task = None
-        self.hud._theme_check_at = 0
-        self.hud._scene_style = self.hud._scene_color = None
+        if self.host_pid and pid != self.host_pid:
+            self.pending_pid = None
+            self.checking = self.managed and self.applied is not None
+            self.check_started = time.monotonic()
+            self.matches = self.misses = 0
+            self.previous_mismatch = ()
+        self.host_pid = pid
+        if self.checking and time.monotonic()-self.check_started >= 45:
+            # 遮挡、滚动或后台挂起只代表无法确认，不判为失败，也不补弹。
+            self.checking = False
 
     def observe(self, samples):
-        """Consume the HUD's existing background samples only during the restart check."""
-        host = self.hud.host or {}
-        if not self.checking or self.new_host != (host.get('pid'),host.get('hwnd')):
+        if not self.checking or time.monotonic()-self.check_started < 3:
             return
-        age = time.monotonic() - self.connected_at
-        if age < 3:
-            return
-        scene = self.change.scene
-        wrong = tuple(name for name,color in samples.items() if color and not surface_matches(scene,color))
-        complete = all(samples.get(name) for name in ('正文','左侧','顶部'))
+        scene = self.applied.scene
+        wrong = tuple(k for k,v in samples.items() if v and not surface_matches(scene,v))
+        complete = all(samples.get(k) for k in ('正文','左侧','顶部'))
         self.matches = self.matches+1 if complete and not wrong else 0
         self.misses = self.misses+1 if wrong and wrong == self.previous_mismatch else int(bool(wrong))
         self.previous_mismatch = wrong
-        if self.matches < 2 and (self.misses < 3 or age < 9):
+        if self.matches < 2 and (self.misses < 3 or time.monotonic()-self.check_started < 9):
             return
-        error = self._config_error(reopened=True)
-        if error:
-            self._fail(error)
+        self.checking = False
+        self.problem = ''
+        if not self.profile_matches():
+            self.problem = '配置目录与 Astra 启动时不一致。请重新打开 Astra 后再试。'
+            return
+        try:
+            changed = self.applied.differences()
+        except (OSError,ValueError):
+            self.problem = '无法回读 config.toml。请检查文件是否存在且格式正确。'
+            return
+        if changed:
+            self.problem = '重启后以下配置与写入时不同 · ' + ' / '.join(changed)
         elif wrong:
             detail = '  /  '.join(name+' '+samples[name].upper() for name in wrong)
-            reason = ('配置已保存，但正文底色仍有差异。请核对 Codex 外观和配置目录。' if '正文' in wrong else
+            reason = ('配置已保存，但正文底色仍有差异。请核对 Codex 外观与配置目录。' if '正文' in wrong else
                       '正文已匹配，边缘仍有色差。请检查 Codex 的侧栏透明设置。')
-            self._fail(reason + '\n' + detail + '\n目标底色 ' + PALETTES[scene]['surface'])
+            self.problem = reason + '\n' + detail + '\n目标底色 ' + PALETTES[scene]['surface']
         else:
-            self.stop()
-            self.hud._theme_check_at = time.monotonic() + 8
-            self.hud._theme_message('Codex 已重启，配色验证通过。')
+            self.hud._theme_check_at = float('inf')

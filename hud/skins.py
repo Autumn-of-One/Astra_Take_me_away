@@ -18,6 +18,10 @@ SKIN_GROUPS = (
 
 DEFAULT_SKIN = 'ocean'
 DEFAULT_GLOBAL_THEME = 'ocean'
+COSMOS_BLACK = '#000003'
+OCEAN_INK = '#0B3E64'
+# 浪尖、浅水、中层、珊瑚礁和海床，浮窗与全局背景共用。
+OCEAN_WATER = ('#77D9ED', '#D5F7FC', '#8EDDEA', '#53B3D3', '#287DA8')
 GLOBAL_THEMES = ('off', 'ocean', 'cosmos')
 # Retired names can still appear in an imported theme selection.
 LEGACY_SKINS = {'system':'obsidian', 'sumi':'obsidian', 'celadon':'frosted'}
@@ -186,12 +190,12 @@ HUD_THEMES = {
         name='星空典藏', dark=True, acrylic=False, acrylic_abgr=0,
         shell='cosmos', tile_style='star_glass', digit_style='constellation', chart_style='comet',
         gauge_style='cosmos', chip_style='star_pill', icon_style='cosmos', numeric='sans',
-        bg='#000001', surface='#010108', surface_alpha=255, tile='#0b1326', tile_alpha=255,
+        bg=COSMOS_BLACK, surface=COSMOS_BLACK, surface_alpha=255, tile='#0b1326', tile_alpha=255,
         border='#85a7dc', border_alpha=60, fg='#d1e1f9', muted='#a2bce1', faint='#729ad4',
         dim='#0b1326', accent='#85a7dc', live='#59af9c', ok='#59af9c', warn='#cca76d',
         danger='#d87a89', hover_bg='#729ad4', hover_alpha=28, tooltip_bg='#030610',
         green='#3cb393', quota_ring='#358f80', series1='#347f79', series2='#597ba5', series3='#846fa4', track='#151f32',
-        moon_ground='#292932', moon_rim='#686572', pixel_digits=False,
+        pixel_digits=False,
         quota_bar=dict(abundant='#319f7f', surplus='#6bb3a3', normal='#8499b7',
                        critical='#b97282', severe='#d0556a', unknown='#71859e'),
         quota_text=dict(abundant='#51b89b', surplus='#86c0b5', normal='#9dacc4',
@@ -202,8 +206,8 @@ HUD_THEMES = {
         shell='ocean', tile_style='bubble_glass', digit_style='sealife', chart_style='wave',
         gauge_style='ocean', chip_style='pebble', icon_style='ocean', numeric='rounded',
         bg='#e3f2f9', surface='#f2fafd', surface_alpha=255, tile='#d4ebf5', tile_alpha=235,
-        border='#0d2a3f', border_alpha=45, fg='#0d2a3f', muted='#294e66', faint='#365771', dim='#b5d7e7',
-        accent='#065c8c', live='#08633f', ok='#08633f', warn='#754500', danger='#a02627',
+        border='#0d2a3f', border_alpha=45, fg=OCEAN_INK, muted='#285571', faint='#365771', dim='#b5d7e7',
+        accent='#006d32', live='#08633f', ok='#08633f', warn='#754500', danger='#a02627',
         green='#14825b', series2='#ce5023', series3='#7d4fc0', track='#cfe6f0',
         hover_bg='#0b6fa8', hover_alpha=18, tooltip_bg='#0d2a3f', pixel_digits=False,
         tide_ring='#10774f', tide_water='#b1e3f5', bubble='#57b7de', sand='#fae6bd',

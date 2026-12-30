@@ -302,6 +302,128 @@ class HUDInteractionTests(unittest.TestCase):
             self.assertIsNone(w._scene.next_meteor)
             self.assertFalse(w._activity_timer.isActive())
 
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows global themes')
+    def test_global_theme_transparent_panel_and_pill_default_and_opt_out(self):
+        w = self.w
+        w._init_demo_data()
+        self.assertNotIn('scene_transparent', w.display_options)
+
+        def toggle():
+            menu = w._build_context_menu()
+            scenes = menu
+            for label in ('外观主题', 'Codex 全局主题'):
+                scenes = next(a.menu() for a in scenes.actions() if a.text() == w.ui(label))
+            action = next(a for a in scenes.actions() if a.text() == w.ui('浮窗背景透明'))
+            checked = action.isChecked()
+            action.trigger()
+            menu.deleteLater()
+            return checked
+
+        def check_layer(clear):
+            w.draw()
+            self.finish_animation()
+            w.grab()
+            image = w._scene.layer.toImage().convertToFormat(QImage.Format_ARGB32)
+            alpha = bytes(image.constBits())[3::4]
+            # 保留实色文字，空白处仍能拖动。检查整张底图以捕捉未去掉的海洋卡片。
+            self.assertGreater(alpha.count(255), 100)
+            if clear:
+                self.assertGreater(alpha.count(1), len(alpha)*.65)
+            else:
+                self.assertGreater(alpha.count(255), len(alpha)*.85)
+
+        for skin, style in [('cosmos', 'black'), ('ocean', 'light')]:
+            with self.subTest(skin=skin):
+                w.set_skin(skin)
+                w.set_view_mode('expanded')
+                w.set_global_view(skin)
+                w._scene_style = style
+                with patch.object(w.global_view, 'isVisible', return_value=True), patch.object(w, '_sync_global_view'):
+                    check_layer(True)
+                    self.assertTrue(toggle())
+                    self.assertFalse(read_preferences(w.preferences_path)['display']['scene_transparent'])
+                    check_layer(False)
+                    self.assertFalse(toggle())
+                    self.assertTrue(read_preferences(w.preferences_path)['display']['scene_transparent'])
+                    check_layer(True)
+                    for target in ('anttrail', 'cost-turn', 'model-watch'):
+                        rect = next(r for r, k, _ in w._hit_regions if k == target)
+                        self.assertEqual(w._hit_test(rect.center())[0], target)
+                    w._scene_style = 'mid'
+                    check_layer(False)
+                    w._scene_style = style
+                    w.set_view_mode('floating')
+                    check_layer(True)
+                    w.set_skin('ocean' if skin == 'cosmos' else 'cosmos')
+                    check_layer(True)
+                    w.set_skin(skin)
+                    self.assertTrue(toggle())
+                    check_layer(False)
+                    self.assertFalse(toggle())
+                check_layer(False)
+                w.set_global_view('off')
+                check_layer(False)
+                self.assertTrue(read_preferences(w.preferences_path)['display']['scene_transparent'])
+                w.set_global_view(skin)
+
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows global themes')
+    def test_transparent_hud_all_skins_follow_the_global_background(self):
+        from global_view import PALETTES
+        from skins import SKINS, hud_theme
+        from transparent import contrast
+        w = self.w
+        w._init_demo_data()
+        w.display_options['scene_transparent'] = True
+        for scene, style in [('ocean','light'), ('cosmos','black')]:
+            w.set_global_view(scene)
+            w._scene_style = style
+            with patch.object(w.global_view, 'isVisible', return_value=True):
+                for skin in SKINS:
+                    w.set_skin(skin)
+                    for mode in ('expanded', 'floating'):
+                        with self.subTest(scene=scene, skin=skin, mode=mode):
+                            w.set_view_mode(mode)
+                            w.draw()
+                            self.finish_animation()
+                            image = w.grab().toImage().convertToFormat(QImage.Format_ARGB32)
+                            alpha = bytes(image.constBits())[3::4]
+                            self.assertGreater(alpha.count(1), len(alpha)*.50)
+                            self.assertGreater(alpha.count(255), 100)
+                            self.assertFalse(w._acrylic_active)
+                            theme = w._frame_theme()
+                            self.assertEqual(theme['digit_style'], hud_theme(skin)['digit_style'])
+                            for key in ('fg', 'muted', 'accent'):
+                                self.assertGreaterEqual(contrast(theme[key], PALETTES[scene]['surface']), 4.5)
+                            if mode == 'expanded':
+                                for target in ('model-watch','anttrail','cost-turn'):
+                                    rect = next(r for r,k,_ in w._hit_regions if k == target)
+                                    self.assertEqual(w._hit_test(rect.center())[0], target)
+                    self.assertEqual(w.skin, skin)
+                    self.assertEqual(w.global_theme, scene)
+
+    def test_cosmos_panel_and_pill_share_global_black_to_the_bottom(self):
+        from PySide6.QtGui import QColor
+        from global_view import PALETTES
+        from skin_cosmos import Scene
+        from skins import hud_theme
+        theme = hud_theme('cosmos')
+        black = QColor(PALETTES['cosmos']['surface']).rgba()
+        scene = Scene()
+        for pill, height in ((False, 670), (False, 210), (True, 34)):
+            with self.subTest(pill=pill, height=height):
+                image = QImage(410, height, QImage.Format_ARGB32_Premultiplied)
+                image.fill(Qt.transparent)
+                with QPainter(image) as painter:
+                    painter.setRenderHint(QPainter.Antialiasing)
+                    scene.scenery(painter, 410, height, theme, pill, False,
+                                  SimpleNamespace(scenery_top=height-52))
+                # 避开外框，星点及其微光之外应保留原生底色。费用行也有星星。
+                for top in (8, height//2-8, height-24):
+                    pixels = [image.pixel(x, y) for x in range(20, 390) for y in range(top, top+16)]
+                    self.assertGreater(pixels.count(black), len(pixels)*.93)
+                    if not pill and top == height-24:
+                        self.assertLess(pixels.count(black), len(pixels))
+
     def test_cosmos_modules_leave_sky_visible_except_hover_and_warning(self):
         from PySide6.QtCore import QRectF
         from PySide6.QtGui import QColor
@@ -460,7 +582,7 @@ class HUDInteractionTests(unittest.TestCase):
             w.grab()
             draw.assert_not_called()
 
-    def test_cosmos_dials_hits_spectrum_and_lunar_prices(self):
+    def test_cosmos_dials_hits_spectrum_and_price_cells(self):
         w=self.w
         w._init_demo_data()
         w.cost.update(turn='$10.67',session='$1,755.37')
@@ -3200,6 +3322,24 @@ class HUDInteractionTests(unittest.TestCase):
         self.finish_animation()
         self.assertEqual(w._display_state, 'pill')
 
+    def test_ambiguous_choices_first_with_distinct_suffixes(self):
+        w = self.w
+        a, b = '10000000-0000-7000-8000-000012345678', '10000000-0000-7000-8000-000087654321'
+        w.sessions = [dict(id='other', name='对话甲'), dict(id=a, name='同一标题'), dict(id=b, name='同一标题')]
+        w.follow = True
+        w.ambiguous_ids = {a, b}
+        with patch.object(w, 'bind') as bind:
+            w.choose()
+            picker = w.selector
+            self.assertIn('同名候选', picker._list.item(0).text())
+            self.assertIn('12345678', picker._list.item(0).text())
+            self.assertIn('87654321', picker._list.item(1).text())
+            self.assertIn('对话甲', picker._list.item(2).text())
+            point = picker._list.visualItemRect(picker._list.item(1)).center()
+            QTest.mouseClick(picker._list.viewport(), Qt.LeftButton, Qt.NoModifier, point)
+            self.app.processEvents()
+            bind.assert_called_once_with(b, manual=True)
+
     def test_selecting_a_chat_finishes_after_mouse_release_then_disposes_the_picker(self):
         w = self.w
         w.sessions = [dict(id='chat-a', name='对话甲'), dict(id='chat-b', name='对话乙')]
@@ -3383,8 +3523,43 @@ class HUDInteractionTests(unittest.TestCase):
         w._commit_hover_expand()
         self.assertEqual(w._display_state, 'expanded')
 
+    def test_color_reads_do_not_block_or_overwrite_newer_input(self):
+        import threading
+        w=self.w
+        w.view_mode='auto'
+        w.composer_strip=True
+        w.visible=False
+        gate=threading.Event()
+        started=threading.Event()
+        threads=[]
+        def sample(points,allowed):
+            threads.append(threading.get_ident())
+            started.set()
+            gate.wait(3)
+            return ['#171717' if points[0][0]==1 else '#EEEEEE']*6
+        def request(x):
+            w._request_tint('composer',{'composer':[(x,0)]},{101},w.host)
+        with patch.object(w.desktop_colors,'sample',side_effect=sample):
+            try:
+                request(1)
+                self.assertTrue(started.wait(1))
+                self.assertNotEqual(threads[0],threading.get_ident())
+                request(1)
+                request(2)
+            finally:
+                gate.set()
+            w._tint_pool.submit(lambda:None).result(timeout=3)
+            w.pump_queue()
+            self.assertEqual(w.composer_background,'#eeeeee')
+            request(2)
+            self.assertEqual(len(threads),2)
+            self.assertFalse(w._tint_jobs)
+
     def test_transparent_panel_samples_its_own_position_instead_of_input(self):
         w = self.w
+        def finish_color():
+            w._tint_pool.submit(lambda:None).result(timeout=3)
+            w.pump_queue()
         w.host['composer_slot'] = (-3280, w.host['y']+880, -2810, w.host['y']+908)
         w.set_skin('transparent')
         w.set_view_mode('auto')
@@ -3395,6 +3570,7 @@ class HUDInteractionTests(unittest.TestCase):
             point = w.geometry().center()
             self.mouse(QEvent.MouseButtonPress, point)
             self.mouse(QEvent.MouseButtonRelease, point)
+            finish_color()
             self.assertEqual(w._active_theme()['surface'], '#181818')
             self.assertEqual(w._display_state, 'expanded')
             self.assertTrue(sample.called)
@@ -3402,16 +3578,19 @@ class HUDInteractionTests(unittest.TestCase):
             sample.return_value = ['#fafafa'] * 6
             w.color_sample_at = 0
             w._update_appearance()
+            finish_color()
             self.assertEqual(w._active_theme()['surface'], '#fafafa')
             sample.return_value = []
             w.color_sample_at = 0
             w._update_appearance()
+            finish_color()
             self.assertEqual(w._active_theme()['surface'], '#fafafa')
             w._trigger_action('collapse')
             self.assertEqual(w._active_theme()['surface'], '#565656')
             sample.return_value = ['#181818']*6
             w._set_hover(False, force=True)
             self.expand()
+            finish_color()
             self.assertEqual(w._display_state, 'expanded')
             opened = w._active_theme()
             self.assertEqual(opened['surface'], '#181818')

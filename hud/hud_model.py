@@ -327,6 +327,13 @@ def display_options(raw=None):
         options['rate_mode'] = 'total'
     if raw.get('sky_labels') is True:
         options['sky_labels'] = True
+    # 只有明确选择过才写入，取消勾选也要保留。
+    if isinstance(raw.get('scene_transparent'), bool):
+        options['scene_transparent'] = raw['scene_transparent']
+    if raw.get('scene_quality') in ('quality','eco'):
+        options['scene_quality'] = raw['scene_quality']
+    if raw.get('manage_scene_palette') is True:
+        options['manage_scene_palette'] = True
     hidden_tips = raw.get('hidden_scene_tips')
     if isinstance(hidden_tips, list) and hidden_tips:
         options['hidden_scene_tips'] = [k for k in ('cosmos','ocean') if k in hidden_tips]
@@ -456,6 +463,7 @@ def recent_turn_history(tail, limit=10, rate_mode='model'):
                 number=number, end=row.get('end'),
                 rate=float(rate) if valid else None,
                 basis='model' if adjusted else 'total',
+                rate_method=perf.get('rate_method') if adjusted else 'total',
                 output_tokens=perf.get('output_tokens', 0) if isinstance(perf, dict) else 0,
                 duration_ms=perf.get('duration_ms') if isinstance(perf, dict) else None,
                 valid=valid,
@@ -601,6 +609,11 @@ def build_hud_snapshot(
     status_code, status_label, status_tone = classify_status(
         error, notice, loading, feedback, tail, rate, perf_kind
     )
+    if status_code == 'calibrated' and rate_mode == 'model':
+        if perf.get('rate_method') == 'non_tool':
+            status_label = '耗时估算'
+        elif perf.get('rate_method') == 'total':
+            status_label = '综合吞吐'
     timing = perf.get('timing', {}) if not loading else {}
     working = active and timing.get('tool_count', 0) and status_code in ('running', 'waiting')
     first_wait = (active and status_code == 'waiting' and not working and timing.get('ttft_ms') is None
@@ -613,6 +626,8 @@ def build_hud_snapshot(
         status_label = '工具执行中' + (f' ×{count}' if count > 1 else '')
     elif first_wait:
         status_label = '等待首包'
+    elif status_code == 'waiting' and rate_mode == 'model' and perf.get('rate_method') == 'calibrating':
+        status_label = '测速校准中'
     elif status_code == 'running' and rate_mode == 'model' and perf.get('sample_age_ms', 0) >= 5000:
         output_state = 'render' if rendering else 'hold'
         status_label = '渲染中' if rendering else '等待用量'
@@ -626,6 +641,9 @@ def build_hud_snapshot(
     model_name = clean_model_name(getattr(tail, 'model', '')) if (tail and not loading) else ''
 
     speed_value = format_speed_readout(rate, loading, perf_kind)
+    if (rate_mode == 'model' and perf_kind == 'completed_turn'
+            and perf.get('rate_method') == 'non_tool' and speed_value != '--'):
+        speed_value = '~' + speed_value
     if working:
         speed_value = speed_value.removeprefix('~')
     provisional = perf_kind == 'recorded_lower_bound'
@@ -671,6 +689,7 @@ def build_hud_snapshot(
             sparkline = sparkline[-9:]
             sparkline.append(dict(turn_id=ident, number=completed_turns+1, end=None,
                                   rate=current, basis=perf.get('display_basis', rate_mode),
+                                  rate_method=perf.get('rate_method') if rate_mode == 'model' else 'total',
                                   output_tokens=perf['output_tokens'], valid=True, provisional=True))
 
     # Session cumulative totals (strictly scoped to the entire conversation!)
@@ -800,6 +819,8 @@ def build_hud_snapshot(
             model_rate=perf.get('model_tokens_per_second') if not loading else None,
             timed_output=perf.get('timed_output') if not loading else None,
             generation_ms=perf.get('generation_ms') if not loading else None,
+            estimate_ms=perf.get('estimate_ms') if not loading else None,
+            estimate_tokens=perf.get('estimate_tokens') if not loading else None,
             sample_age_ms=perf.get('sample_age_ms') if not loading else None,
             basis=perf.get('display_basis','model'),
             fallback=rate_mode == 'model' and perf.get('display_basis') == 'total' and rate is not None and not loading,

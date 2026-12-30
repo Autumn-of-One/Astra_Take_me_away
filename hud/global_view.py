@@ -1,21 +1,29 @@
 """Native click-through surfaces shared by Codex global views."""
 import ctypes
+from concurrent.futures import ThreadPoolExecutor
 from ctypes import wintypes
 import os
 import json
+import time
 
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QPainter
 from PySide6.QtWidgets import QWidget
 
 from native_window import configure_hwnd, windows_dll
+from hud_model import GREEN
+from skins import COSMOS_BLACK, OCEAN_INK, OCEAN_WATER
 from transparent import background_color, hex_color, rgb
 
 
 # 手动导入与用户确认的本机切换共用同一套色值。
 PALETTES = {
-    'cosmos': dict(variant='dark', surface='#000003', ink='#FFFFFF', accent='#339CFF', contrast=60),
-    'ocean': dict(variant='light', surface='#D5F7FC', ink='#0D2A3F', accent='#065C8C', contrast=45),
+    'cosmos': dict(variant='dark', surface=COSMOS_BLACK, ink='#FFFFFF', accent='#339CFF', contrast=60),
+    'ocean': dict(variant='light', surface=OCEAN_WATER[1], ink=OCEAN_INK, accent=GREEN.upper(), contrast=45),
 }
+
+# 星位间隔（秒）、流星与鱼群帧间隔（毫秒）。所有档位沿用同一份全尺寸绘制代码。
+SCENE_TIMING = {'quality': (15,33,33), 'balanced': (30,40,50), 'eco': (60,60,80)}
 
 
 def theme_code(skin):
@@ -37,8 +45,12 @@ def _body_points(bounds):
             ((.27,.31),(.34,.67),(.43,.44),(.53,.58),(.63,.24),(.70,.49),(.76,.64))]
 
 
-def sample_surface(desktop, hwnd, bounds):
-    return background_color(desktop.sample(_body_points(bounds), {hwnd}, require_foreground=False))
+def sample_surface(desktop, hwnd, bounds, layer=None):
+    points = _body_points(bounds)
+    if layer is not None:
+        # 沿用七个样本，扣除缓存中的水深渐变与光束后再校验原生配色。
+        return native_color(desktop, hwnd, bounds, layer, points)
+    return background_color(desktop.sample(points, {hwnd}, require_foreground=False))
 
 
 def native_color(desktop, hwnd, bounds, layer, points):
@@ -74,8 +86,7 @@ def surface_matches(scene, color):
         return False
     r,g,b = (sample-target for sample,target in zip(rgb(color), rgb(PALETTES[scene]['surface'])))
     if scene == 'ocean':
-        # 浅海水光叠加后，推荐底色的红通道实测下降约 14–15，白底则会偏高。
-        return -20 <= r <= 10 and abs(g) <= 10 and abs(b) <= 10
+        return max(abs(r),abs(g),abs(b)) <= 12
     return max(abs(r),abs(g),abs(b)) <= 8
 
 
@@ -143,3 +154,62 @@ class Decoration(QWidget):
             configure_hwnd(int(self.winId()))
         if os.name == 'nt':
             above_host(int(self.winId()), host)
+
+
+class CachedScene(Decoration):
+    """One background job at a time. Keep the old full-resolution image during a drag."""
+    def __init__(self, worker_name):
+        super().__init__()
+        self.renderer = ThreadPoolExecutor(max_workers=1, thread_name_prefix=worker_name)
+        self.pending = self.pending_key = None
+        self.render_size = self.sample_size = None
+        self.resize_until = 0
+        self.quality = 'balanced'
+        self.last_frame = None
+        self.next_sync = 0
+
+    def needs_sync(self, host, native):
+        # 原生窗口仍按原节拍跟随。静止时跳过重复的 DPI 换算和图层排序。
+        now = time.monotonic()
+        if (self.isVisible() and self.pending is None and not self.resize_until
+                and self.last_frame == (host,native) and now < self.next_sync):
+            return False
+        self.last_frame = (host,native)
+        self.next_sync = now + .5
+        return True
+
+    def render_ready(self):
+        size = self.size()
+        now = time.monotonic()
+        if size != self.render_size:
+            if self.render_size is not None:
+                self.resize_until = now + .25
+            self.render_size = size
+        if now < self.resize_until:
+            return False
+        self.resize_until = 0
+        return True
+
+    def request_image(self, key, current, render):
+        if not self.render_ready():
+            return None
+        if self.pending is not None:
+            if not self.pending.done():
+                return None
+            result = self.pending.result()
+            self.pending = None
+            if self.pending_key == key:
+                return result
+        if current != key:
+            self.pending_key = key
+            self.pending = self.renderer.submit(render, *key)
+        return None
+
+    def paint_cached(self, image):
+        if image is None:
+            return
+        with QPainter(self) as p:
+            if image.size() == self.size():
+                p.drawImage(0,0,image)
+            else:
+                p.drawImage(self.rect(),image)
