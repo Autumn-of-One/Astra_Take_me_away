@@ -58,6 +58,13 @@ class IndependentApiRouteTests(unittest.TestCase):
                 patch.dict(os.environ, env, clear=False):
             yield spawn
 
+    def write_bank_questions(self, job):
+        prompts = [f'Choose {n} integers from 1 to 355. Write each independently and separate the numbers by spaces. Output only numbers.'
+                   for n in (302, 318, 325)]
+        text = (json.dumps(dict(set='a1b2c3d4-1234abcd-12345678', answers=[''] * 3))
+                + json.dumps(dict(prompts=prompts)))
+        (job.root / 'questions.txt').write_text(text, encoding='utf-8')
+
     def test_detection_independent_routes_both_api_key_modes_without_auth_file(self):
         for auth in ('experimental_bearer_token', 'env_key'):
             with self.subTest(auth=auth):
@@ -132,16 +139,38 @@ class IndependentApiRouteTests(unittest.TestCase):
                         self.assertNotIn(self.secret, ' '.join(map(str, bridge_args)))
                         self.assertNotIn(self.secret, str(bridge_env))
                         self.assertFalse((self.home / 'auth.json').exists())
-                        prompts = [f'Choose {n} integers from 1 to 355. Write each independently and separate the numbers by spaces. Output only numbers.'
-                                   for n in (302, 318, 325)]
-                        text = (json.dumps(dict(set='a1b2c3d4-1234abcd-12345678', answers=[''] * 3))
-                                + json.dumps(dict(prompts=prompts)))
-                        (job.root / 'questions.txt').write_text(text, encoding='utf-8')
+                        self.write_bank_questions(job)
                         spawn.return_value.poll.return_value = None
                         with patch('dubias_local.Detection') as detect:
                             self.assertFalse(job.step())
                         self.assertIs(detect.call_args.kwargs.get('independent'), True)
                         self.assertEqual(detect.call_args.kwargs.get('provider'), 'gateway')
+                    finally:
+                        job.close()
+
+    def test_modelbank_route_change_after_questions_stops_before_cli(self):
+        (self.home / 'auth.json').write_text('fixture', encoding='utf-8')
+        for changed in (False, True):
+            with self.subTest(changed=changed):
+                self.configure_route('env_key')
+                with self.mock_detection_runtime() as spawn:
+                    job = ModelBankRun(home=self.home, provider='gateway', effort='high', target=TARGET)
+                    try:
+                        self.assertEqual(spawn.call_count, 1)
+                        self.write_bank_questions(job)
+                        spawn.return_value.poll.return_value = None
+                        if changed:
+                            write_config(self.home, 'gateway', 'https://changed.example.invalid/v1',
+                                         fields=['requires_openai_auth = false',
+                                                 'env_key = ' + json.dumps(self.env_name)])
+                            with self.assertRaises(ProbeError) as caught:
+                                job.step()
+                            self.assertIn('线路配置已更新', str(caught.exception))
+                            self.assertEqual(spawn.call_count, 1)
+                        else:
+                            self.assertFalse(job.step())
+                            self.assertIsNotNone(job.task)
+                            self.assertEqual(spawn.call_count, 2)
                     finally:
                         job.close()
 

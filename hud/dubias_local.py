@@ -835,8 +835,11 @@ class ModelBankRun:
         self.login = auth_signature(home)
         if not self.login and not self.independent:
             raise ProbeError('登录异常', '未确认本机登录，未发起抽测。')
+        settings, snapshot_proxy = _probe_config(home)
         native_url, _, external_auth = _provider_env(home, provider, {}, independent=self.independent,
-                                                        config_signature=config_signature)
+                                                    config_signature=config_signature, config=(settings, snapshot_proxy))
+        if config_signature is None and provider not in ('', 'openai'):
+            self.config_signature = _config_signature(settings, settings['model_providers'][provider])
         if not self.login and not external_auth:
             raise ProbeError('登录异常', '未确认本机登录，未发起抽测。')
         if not valid_proxy(proxy):
