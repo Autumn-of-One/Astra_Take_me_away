@@ -1620,3 +1620,151 @@ class PanelTests(unittest.TestCase):
         self.assertEqual(conflict_values[:3], ('fixture/config-model', 'low', 'relay'))
         no_turn_values = panel._manual_values(dict(watch, turn=''))
         self.assertEqual(no_turn_values[:3], ('fixture/config-model', 'low', 'relay'))
+
+    def test_manual_config_record_is_independent_from_chat_samples_and_lamp(self):
+        import time
+        from auto_probe import Probe, Turn
+        self.load_turn()
+        self.win.sessions = [dict(id='local', name='本对话标题')]
+        now = time.time()
+        record = Probe(Turn('local', '', now-60, False, 'low', 'relay', TARGET),
+                       '手动三次', target=TARGET, manual=True, attempts=1, finished_at=now)
+        record.ranked(dict(used=3, ranked=[(TARGET,.931),('other',.053)],
+                           target_stats=dict(rank=1,percent=93.1,total=89,shown=2,shared=False)))
+        self.win.auto_probe.history.append(record)
+        self.click_region('model-probe')
+        panel = self.win._watch_dialog
+        panel.refresh()
+        self.app.processEvents()
+        self.assertEqual(panel.chat_name(record), '独立抽测')
+        self.assertEqual(panel.chat_tooltip(record), '独立抽测')
+        self.assertEqual(panel.probe_records.topLevelItemCount(), 1)
+        row = panel.probe_records.topLevelItem(0)
+        self.assertEqual(row.text(1), '独立抽测')
+        self.assertEqual(row.toolTip(1), '独立抽测')
+        self.assertNotIn('本对话标题', row.toolTip(1))
+        self.assertFalse(row.font(0).bold())
+        self.assertNotIn('首行对应浮窗', panel.probe_status.text())
+        self.assertIn('独立抽测', panel.probe_status.text())
+        self.assertNotIn('本对话暂无抽检', panel.probe_status.text())
+        self.assertIs(panel.sample_source, record)
+        self.assertTrue(panel.sample_title.text().startswith('独立抽测 '))
+        self.assertIn('独立抽测', panel.sample_origin.text())
+        self.assertIn('当前配置', panel.sample_origin.text())
+        self.assertNotIn('触发对话', panel.sample_origin.text())
+        self.assertNotIn('本对话标题', panel.sample_origin.text())
+        self.assertEqual(panel.sample_origin.toolTip(), '独立抽测')
+        self.assertIsNone(self.win._latest_probe())
+        self.assertEqual(self.win._probe_signal(), 'idle')
+        self.assertEqual(self.win.build_status_payload()['fingerprint']['signal'], 'idle')
+        self.win.set_language('en')
+        panel.refresh()
+        self.assertEqual(panel.chat_name(record), 'Independent probe')
+        self.assertTrue(panel.sample_title.text().startswith('Independent probe '))
+        self.assertIn('Independent probe', panel.sample_origin.text())
+        self.assertIn('Current config', panel.sample_origin.text())
+        self.assertNotIn('Source chat', panel.sample_origin.text())
+        self.assertIn('Independent probe', panel.probe_status.text())
+
+    def test_finish_keeps_independent_manual_distinct_but_preserves_real_other_chat_hint(self):
+        import time
+        from auto_probe import Probe, Turn
+        self.load_turn()
+        self.win.sessions = [dict(id='local', name='原对话'), dict(id='other', name='当前对话')]
+        self.click_region('model-probe')
+        panel = self.win._watch_dialog
+        now = time.time()
+        solo = Probe(Turn('local', '', now-30, False, 'low', 'relay', TARGET), '手动三次',
+                     '抽测中', target=TARGET, manual=True, attempts=1, finished_at=now)
+        solo.ranked(dict(used=3, ranked=[(TARGET,.932),('other',.068)]))
+        panel.pending_probe = solo
+        self.win.thread = 'other'
+        panel.finish_probe()
+        self.assertEqual(self.win.auto_probe.history[0].source.turn, '')
+        self.assertIn('独立抽测', panel.result_title.text())
+        self.assertNotIn('其他对话的手动抽测', panel.result_title.text())
+        self.assertIs(panel.sample_source, solo)
+        self.assertEqual(panel.probe_records.topLevelItem(0).text(1), '独立抽测')
+        self.assertFalse(panel.probe_records.topLevelItem(0).font(0).bold())
+
+        # 真正来自原对话其他轮次的记录仍提示“其他对话”，不被独立抽测分支吞掉。
+        self.win.thread = 'local'
+        panel.refresh()
+        self.win.thread = 'other'
+        other = Probe(Turn('local', 'turn-1', now-20, False, 'high', 'relay', TARGET), '手动三次',
+                      '抽测中', target=TARGET, manual=True, attempts=1, finished_at=now+0.125)
+        other.ranked(dict(used=3, ranked=[(TARGET,.94),('other',.06)]))
+        panel.pending_probe = other
+        panel.finish_probe()
+        self.assertFalse(panel.independent_manual(other))
+        self.assertIn('其他对话的手动抽测', panel.result_title.text())
+        self.assertNotIn('独立抽测', panel.result_title.text())
+        self.assertEqual(panel.probe_records.topLevelItem(0).text(1), '原对话')
+
+    def test_both_libraries_show_alias_match_and_keep_the_requested_id(self):
+        import time
+        from auto_probe import Probe, Turn
+        from dubias_local import target_stats, valid_stats
+        wanted = 'gpt-2x/' + TARGET
+        local = target_stats(wanted, [(TARGET,93.1),('other',5.3)],89)
+        web = target_stats(wanted, [(TARGET,93.1),('other',5.3)],83)
+        self.assertEqual(local['alias'], TARGET)
+        self.assertEqual(web['alias'], TARGET)
+        self.assertTrue(valid_stats(local) and valid_stats(web))
+        self.assertFalse(valid_stats(dict(local, alias='not a model')))
+        self.assertFalse(valid_stats(dict(local, rank=None, percent=None)))
+        now = time.time()
+        row = Probe(Turn('local','t',now-60,False,'high','relay',wanted), '手动三次',
+                    target=wanted, manual=True, attempts=1, finished_at=now)
+        row.ranked(dict(used=3, ranked=[(TARGET,.931),('other',.053)], target_stats=local))
+        row.bank_score = dict(model=TARGET, percent=93.1, uncertain=False, target_stats=web)
+        self.assertEqual(row.target, wanted)
+        self.assertEqual(row.winner, TARGET)
+        self.assertEqual(row.signal, 'match')
+        self.assertEqual(row.conflict, '')
+        self.win.auto_probe.history.append(row)
+        self.click_region('model-probe')
+        panel = self.win._watch_dialog
+        panel.select_record(panel.probe_records.topLevelItem(0),0)
+        self.assertEqual([[field.text() for field in values[1:]] for values in panel.dubias_compare.values],
+                         [['#1 / 89 · 别名','93.10%',TARGET,'93.10%'],
+                          ['#1 / 83 · 别名','93.1%',TARGET,'93.1%']])
+        for index in (0,1):
+            tooltip = panel.dubias_compare.values[index][1].toolTip()
+            self.assertIn('别名匹配', tooltip)
+            self.assertIn(TARGET, tooltip)
+        self.assertEqual(panel.probe_records.topLevelItem(0).text(8), wanted)
+        self.assertEqual(panel.probe_records.topLevelItem(0).toolTip(8), wanted)
+        self.win.set_language('en')
+        panel.refresh()
+        for index, expected_rank in enumerate(('#1 / 89 · alias', '#1 / 83 · alias')):
+            self.assertEqual(panel.dubias_compare.values[index][1].text(), expected_rank)
+            self.assertIn('Alias match: ' + TARGET,
+                          panel.dubias_compare.values[index][1].toolTip())
+
+    def test_alias_into_shared_candidate_stays_uncertain_in_both_libraries(self):
+        import time
+        from auto_probe import Probe, Turn
+        from dubias_local import target_stats
+        wanted = 'gpt-2x/gpt-6-astra'
+        shared_alias = 'gpt-6-astra'
+        local = target_stats(wanted, [(shared_alias,93.1),('other',5.3)],89)
+        web = target_stats(wanted, [(shared_alias,93.1),('other',5.3)],83)
+        self.assertTrue(local['shared'] and web['shared'])
+        self.assertEqual((local['alias'], web['alias']), (shared_alias, shared_alias))
+        now = time.time()
+        row = Probe(Turn('local','t',now-60,False,'high'), '手动三次', target=wanted,
+                    manual=True, attempts=1, finished_at=now)
+        row.ranked(dict(used=3, ranked=[(shared_alias,.931),('other',.053)], target_stats=local))
+        row.bank_score = dict(model=shared_alias, percent=93.1, uncertain=False, target_stats=web)
+        self.assertEqual(row.signal, 'uncertain')
+        self.assertEqual(row.confidence_grade, '')
+        self.assertIn('共用候选', row.decision_block)
+        self.win.auto_probe.history.append(row)
+        self.click_region('model-probe')
+        panel = self.win._watch_dialog
+        panel.select_record(panel.probe_records.topLevelItem(0),0)
+        for index in (0,1):
+            self.assertEqual(panel.dubias_compare.values[index][1].text(), '#1 · 共用指纹 · 别名')
+            self.assertEqual(panel.dubias_compare.values[index][2].text(), '—')
+        self.assertIn('存疑', panel.probe_records.topLevelItem(0).text(7))

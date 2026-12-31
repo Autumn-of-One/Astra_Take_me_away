@@ -20,7 +20,7 @@ from catalog import local_rollout
 from astra_watch import TARGET, model_id, probe_effort, provider_id, turn_model
 from costs import price_identity
 from dubias_local import (BANK_ERRORS, PROBE_COUNT, Detection, ModelBankRun, ProbeError,
-                          batch_timeout, guard_subscription, valid_bank_reply, valid_bank_score, valid_proxy, valid_stats)
+                          _request_alias, batch_timeout, guard_subscription, valid_bank_reply, valid_bank_score, valid_proxy, valid_stats)
 from routing import UUID
 
 DEFAULT_PERCENT = 20
@@ -217,6 +217,17 @@ class Probe:
     def decision_model(self):
         return self.bank_score['model'] if self.reviewed else self.winner
 
+    def _matches_target(self, model, stats):
+        """仅按该库自己的统计和请求实际后缀识别目标，不跨库借别名。"""
+        if not isinstance(model, str) or not self.target:
+            return False
+        key = model.casefold()
+        if key == self.target.casefold():
+            return True
+        alias = _request_alias(self.target)
+        return bool(alias and valid_stats(stats) and stats.get('alias')
+                    and key == stats['alias'].casefold() == alias.casefold())
+
     @property
     def preflight_failed(self):
         return not self.attempts and self.status in ('线路待核对', '配置异常', '登录异常', '隔离失败')
@@ -227,9 +238,12 @@ class Probe:
         web = self.bank_score
         if not self.winner or not web or 'model' not in web:
             return ''
-        if web['model'].casefold() != self.winner.casefold():
+        web_stats = web.get('target_stats')
+        if (web['model'].casefold() != self.winner.casefold()
+                and not (self._matches_target(self.winner, self.target_stats)
+                         and self._matches_target(web['model'], web_stats))):
             return '双库冲突'
-        if self.reviewed and self.initial_signal == 'mismatch' and web['model'].casefold() == self.target.casefold():
+        if self.reviewed and self.initial_signal == 'mismatch' and self._matches_target(web['model'], web_stats):
             return '两次抽检冲突'
         return ''
 
@@ -245,7 +259,7 @@ class Probe:
             stats = self.bank_score.get('target_stats')
             if stats and stats['shared']:
                 return '共用候选，无法区分单一型号'
-            if self.bank_score['model'].casefold() != self.target.casefold() and not (stats and stats['rank']):
+            if not self._matches_target(self.bank_score['model'], stats) and not (stats and stats['rank']):
                 if stats and stats['total'] == stats['shown']:
                     return 'ModelBank 未收录目标'
                 return 'ModelBank 未确认收录目标'
@@ -262,14 +276,14 @@ class Probe:
             if not self.reviewed or self.initial_signal not in ('uncertain', 'mismatch'):
                 return ''
             # 强红还需要首测方向明确，且复核批内两个库确实都收录了目标。
-            if self.decision_model.casefold() != self.target.casefold():
+            if not self._matches_target(self.decision_model, self.bank_score.get('target_stats')):
                 if not self.target_stats or not self.target_stats['rank']:
                     return ''
                 if self.initial_signal != 'mismatch':
                     return '较为可信'
             return '相当可信'
         if self.confidence > HIGH_CONFIDENCE:
-            return '相当可信' if self.winner.casefold() == self.target.casefold() else '较为可信'
+            return '相当可信' if self._matches_target(self.winner, self.target_stats) else '较为可信'
         # 按输入的十进制精度比较，57% 与 7% 正好相差 50 个百分点。
         if self.runner_up is not None and Decimal(str(self.confidence)) - Decimal(str(self.runner_up)) >= Decimal(str(MIN_LEAD)):
             return '较为可信'
@@ -301,7 +315,8 @@ class Probe:
             return 'retry' if self.status in RETRYABLE else 'idle'
         if not self.confidence_grade:
             return 'uncertain'
-        return 'match' if self.decision_model.casefold() == self.target.casefold() else 'mismatch'
+        stats = self.bank_score.get('target_stats') if self.reviewed else self.target_stats
+        return 'match' if self._matches_target(self.decision_model, stats) else 'mismatch'
 
     @property
     def lamp(self):
