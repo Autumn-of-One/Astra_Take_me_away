@@ -438,39 +438,15 @@ def codex_proxy_hint(home):
     return '未检测到进程代理变量或 Codex 系统代理开关。需要代理时可在上方选择。'
 
 
-def manual_config(home):
-    """只提取当前自定义 Responses 线路的三项可测值和配置摘要。"""
-    try:
-        settings, _ = _probe_config(home)
-    except (OSError, ValueError):
-        return None
-    if not isinstance(settings, dict):
-        return None
-    provider = settings.get('model_provider')
-    providers = settings.get('model_providers')
-    row = providers.get(provider) if isinstance(providers, dict) and isinstance(provider, str) else None
-    has_url = (isinstance(row, dict) and isinstance(row.get('base_url'), str)
-               and bool(row['base_url'].strip()))
-    model = model_id(settings.get('model'))
-    level = settings.get('model_reasoning_effort')
-    effort = probe_effort(level) if isinstance(level, str) else ''
-    if (not model or not effort or not isinstance(provider, str)
-            or provider in ('', 'openai') or not re.fullmatch('[a-zA-Z0-9_-]{1,64}', provider)
-            or not isinstance(row, dict) or row.get('wire_api', 'responses') != 'responses'
-            or not has_url):
-        return None
-    return dict(model=model, effort=effort, provider=provider, signature=_config_signature(settings, row))
-
-
 def _config_signature(settings, row):
     # 只保存摘要，避免在面板中保留凭据。取题后再校验同一线路。
     fields = (settings.get('model'), settings.get('model_reasoning_effort'), settings.get('model_provider'), row)
     return hashlib.sha256(json.dumps(fields, sort_keys=True, default=str).encode()).digest()
 
 
-def _provider_env(home, provider, env, *, independent=False, config_signature=None):
+def _provider_env(home, provider, env, *, independent=False, config_signature=None, config=None):
     """校验线路快照并注入白名单环境；仅明确的手动独立抽检可放宽认证。"""
-    settings, respect_proxy = _probe_config(home)
+    settings, respect_proxy = config if config is not None else _probe_config(home)
     active = settings.get('model_provider', 'openai')
     if active == 'openai' and provider in ('', 'openai'):
         if settings.get('openai_base_url'):
@@ -535,18 +511,44 @@ def _provider_env(home, provider, env, *, independent=False, config_signature=No
     return 'base_url' not in options, respect_proxy, external_auth
 
 
-def native_provider(home):
-    """返回当前可凭原生登录复用的自定义别名字符串；无合法别名时返回空串。"""
+def manual_snapshot(home):
+    """进入手动页时只解析一次配置，返回含 mtime 的可测快照和原生别名。"""
     try:
-        settings, _ = _probe_config(home)
-        provider = settings.get('model_provider') if isinstance(settings, dict) else None
-        if (not isinstance(provider, str) or provider in ('', 'openai')
-                or not re.fullmatch('[a-zA-Z0-9_-]{1,64}', provider)):
-            return ''
-        native_url, _, _ = _provider_env(home, provider, {})
-    except (OSError, ValueError, TypeError):
-        return ''
-    return provider if native_url else ''
+        settings, proxy = _probe_config(home)
+    except (OSError, ValueError):
+        return None, ''
+    if not isinstance(settings, dict):
+        return None, ''
+    provider = settings.get('model_provider')
+    providers = settings.get('model_providers')
+    row = providers.get(provider) if isinstance(providers, dict) and isinstance(provider, str) else None
+    has_url = (isinstance(row, dict) and isinstance(row.get('base_url'), str)
+               and bool(row['base_url'].strip()))
+    config = None
+    native = ''
+    if (not isinstance(provider, str) or provider in ('', 'openai')
+            or not re.fullmatch('[a-zA-Z0-9_-]{1,64}', provider)
+            or not isinstance(row, dict) or row.get('wire_api', 'responses') != 'responses'):
+        return None, ''
+    if has_url:
+        model = model_id(settings.get('model'))
+        level = settings.get('model_reasoning_effort')
+        effort = probe_effort(level) if isinstance(level, str) else ''
+        if model and effort:
+            try:
+                mtime = os.stat(home/'config.toml').st_mtime
+            except OSError:
+                return None, ''
+            config = dict(model=model, effort=effort, provider=provider,
+                          signature=_config_signature(settings, row), mtime=mtime)
+    else:
+        try:
+            native_url, _, _ = _provider_env(home, provider, {}, config=(settings, proxy))
+        except (OSError, ValueError, TypeError):
+            native_url = False
+        if native_url:
+            native = provider
+    return config, native
 
 
 def valid_proxy(proxy):

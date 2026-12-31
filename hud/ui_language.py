@@ -1366,10 +1366,8 @@ EN = {
     "正在逐题抽测 3 组": "Probing 3 samples sequentially",
     "正在逐题抽测 3 组数字。仅被拒的组换语言补测一次。":
         "Probing 3 samples sequentially. Only rejected prompts retry once in another language.",
-    "依次请求 3 次，仅被拒的组换语言补测一次，最多 6 次。存疑或不一致时由 ModelBank 复核，失败组原题重试一次。复核额外消耗额度或 API 费用，两库合计最多 12 次。":
-        "3 sequential probes. Rejected prompts retry once in another language (6 calls max). ModelBank rechecks uncertain results or mismatches, retrying failed prompts once. Rechecks use extra quota or API credits. Both checks together use up to 12 calls.",
-    "依次请求 3 次，仅被拒的组换语言补测一次，最多 6 次。消耗额度或 API 费用。":
-        "3 sequential probes. Rejected prompts retry once in another language (6 calls max). Uses quota or API credits.",
+    "依次请求 3 次，仅被拒的组换语言补测一次，最多 6 次。":
+        "3 sequential probes. Rejected prompts retry once in another language (6 calls max). ",
     "自动取题并回填 3 组数字，逐题抽测 3 组，失败组原题重试一次。最多 6 次，消耗额度或 API 费用。":
         "Fetch 3 prompts and probe 3 samples sequentially. Failed prompts retry once unchanged. Up to 6 calls use quota or API credits.",
     "自动取题 → 逐题抽测 3 组 → 双库计分，无需打开浏览器。":

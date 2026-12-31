@@ -1,4 +1,5 @@
 '''独立 API 抽测的离线隔离回归；仅用临时假配置、假密钥和模拟进程，不联网。'''
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -46,12 +47,16 @@ class IndependentApiRouteTests(unittest.TestCase):
             raise AssertionError(auth)
         write_config(self.home, 'gateway', self.url, fields=fields)
 
-    def mock_detection_runtime(self):
-        return (patch('dubias_local.native_codex', return_value='mock-codex'),
-                patch('dubias_local.cli_version', return_value=''),
-                patch('dubias_local._native_options', return_value=False),
-                patch('dubias_local.KillJob'),
-                patch('dubias_local.subprocess.Popen'))
+    @contextmanager
+    def mock_detection_runtime(self, env=None):
+        env = {self.env_name: self.secret} if env is None else env
+        with patch('dubias_local.native_codex', return_value='mock-codex'), \
+                patch('dubias_local.cli_version', return_value=''), \
+                patch('dubias_local._native_options', return_value=False), \
+                patch('dubias_local.KillJob'), \
+                patch('dubias_local.subprocess.Popen') as spawn, \
+                patch.dict(os.environ, env, clear=False):
+            yield spawn
 
     def test_detection_independent_routes_both_api_key_modes_without_auth_file(self):
         for auth in ('experimental_bearer_token', 'env_key'):
@@ -59,10 +64,7 @@ class IndependentApiRouteTests(unittest.TestCase):
                 self.configure_route(auth)
                 if (self.home / 'auth.json').exists():
                     (self.home / 'auth.json').unlink()
-                native, version, options, job, popen = self.mock_detection_runtime()
-                with patch.dict(os.environ, {self.env_name: self.secret}, clear=False), \
-                        native as make_codex, version as get_version, options as native_options, \
-                        job as kill_job, popen as spawn:
+                with self.mock_detection_runtime() as spawn:
                     task = Detection(effort='medium', home=self.home, provider='gateway',
                                      target=TARGET, independent=True)
                     try:
@@ -90,10 +92,7 @@ class IndependentApiRouteTests(unittest.TestCase):
                 self.configure_route(auth)
                 if (self.home / 'auth.json').exists():
                     (self.home / 'auth.json').unlink()
-                native, version, options, job, popen = self.mock_detection_runtime()
-                with patch.dict(os.environ, {self.env_name: self.secret}, clear=False), \
-                        native as make_codex, version as get_version, options as native_options, \
-                        job as kill_job, popen as spawn:
+                with self.mock_detection_runtime() as spawn:
                     task = Detection(effort='medium', home=self.home, provider='gateway',
                                      target=TARGET, independent=True)
                     try:
@@ -122,9 +121,7 @@ class IndependentApiRouteTests(unittest.TestCase):
                 self.configure_route(auth)
                 if (self.home / 'auth.json').exists():
                     (self.home / 'auth.json').unlink()
-                with patch.dict(os.environ, {self.env_name: self.secret}, clear=False), \
-                        patch('dubias_local.subprocess.Popen') as spawn, \
-                        patch('dubias_local.KillJob'):
+                with self.mock_detection_runtime() as spawn:
                     job = ModelBankRun(home=self.home, provider='gateway', effort='high',
                                        target=TARGET, independent=True)
                     try:
@@ -166,19 +163,13 @@ class IndependentApiRouteTests(unittest.TestCase):
                 write_config(self.home, 'gateway', self.url, fields=fields)
                 if (self.home / 'auth.json').exists():
                     (self.home / 'auth.json').unlink()
-                native, version, options, job, popen = self.mock_detection_runtime()
-                with patch.dict(os.environ, {self.env_name: self.secret}, clear=False), \
-                        native as make_codex, version as get_version, options as native_options, \
-                        job as kill_job, popen as spawn:
+                with self.mock_detection_runtime() as spawn:
                     with self.assertRaises(ProbeError):
                         Detection(effort='medium', home=self.home, provider='gateway',
                                   target=TARGET, independent=True)
                     spawn.assert_not_called()
         self.configure_route('env_key')
-        native, version, options, job, popen = self.mock_detection_runtime()
-        with patch.dict(os.environ, {self.env_name: self.secret}, clear=False), \
-                native as make_codex, version as get_version, options as native_options, \
-                job as kill_job, popen as spawn:
+        with self.mock_detection_runtime() as spawn:
             with self.assertRaises(ProbeError):
                 Detection(effort='medium', home=self.home, provider='different-route',
                           target=TARGET, independent=True)
@@ -188,19 +179,14 @@ class IndependentApiRouteTests(unittest.TestCase):
         self.configure_route('env_key')
         if (self.home / 'auth.json').exists():
             (self.home / 'auth.json').unlink()
-        native, version, options, job, popen = self.mock_detection_runtime()
-        with patch.dict(os.environ, {self.env_name: ''}, clear=False), \
-                native as make_codex, version as get_version, options as native_options, \
-                job as kill_job, popen as spawn:
+        with self.mock_detection_runtime(env={self.env_name: ''}) as spawn:
             with self.assertRaises(ProbeError):
                 Detection(effort='medium', home=self.home, provider='gateway',
                           target=TARGET, independent=True)
             spawn.assert_not_called()
         write_config(self.home, 'gateway', self.url, fields=[
             'requires_openai_auth = false', 'experimental_bearer_token = ""'])
-        native, version, options, job, popen = self.mock_detection_runtime()
-        with native as make_codex, version as get_version, options as native_options, \
-                job as kill_job, popen as spawn:
+        with self.mock_detection_runtime(env={}) as spawn:
             with self.assertRaises(ProbeError):
                 Detection(effort='medium', home=self.home, provider='gateway',
                           target=TARGET, independent=True)
@@ -208,9 +194,7 @@ class IndependentApiRouteTests(unittest.TestCase):
 
     def test_independent_does_not_bypass_official_openai_login(self):
         (self.home / 'config.toml').write_text('model_provider = "openai"\n', encoding='utf-8')
-        native, version, options, job, popen = self.mock_detection_runtime()
-        with native as make_codex, version as get_version, options as native_options, \
-                job as kill_job, popen as spawn:
+        with self.mock_detection_runtime(env={}) as spawn:
             for provider in ('', 'openai'):
                 with self.subTest(provider=provider):
                     with self.assertRaises(ProbeError):
@@ -228,26 +212,19 @@ class IndependentApiRouteTests(unittest.TestCase):
                 self.configure_route(auth)
                 if (self.home / 'auth.json').exists():
                     (self.home / 'auth.json').unlink()
-                native, version, options, job, popen = self.mock_detection_runtime()
-                with patch.dict(os.environ, {self.env_name: self.secret}, clear=False), \
-                        native as make_codex, version as get_version, options as native_options, \
-                        job as kill_job, popen as spawn:
+                with self.mock_detection_runtime() as spawn:
                     with self.assertRaises(ProbeError):
                         Detection(effort='medium', home=self.home, provider='gateway', target=TARGET)
                     spawn.assert_not_called()
         (self.home / 'auth.json').write_text('fixture')
         self.configure_route('experimental_bearer_token')
-        native, version, options, job, popen = self.mock_detection_runtime()
-        with native as make_codex, version as get_version, options as native_options, \
-                job as kill_job, popen as spawn:
+        with self.mock_detection_runtime(env={}) as spawn:
             with self.assertRaises(ProbeError):
                 Detection(effort='medium', home=self.home, provider='gateway', target=TARGET)
             spawn.assert_not_called()
         (self.home / 'auth.json').unlink()
         self.configure_route('env_key')
-        with patch.dict(os.environ, {self.env_name: self.secret}, clear=False), \
-                patch('dubias_local.subprocess.Popen') as spawn, \
-                patch('dubias_local.KillJob'):
+        with self.mock_detection_runtime() as spawn:
             with self.assertRaises(ProbeError):
                 ModelBankRun(home=self.home, provider='gateway', effort='high', target=TARGET)
             spawn.assert_not_called()
@@ -258,10 +235,7 @@ class IndependentApiRouteTests(unittest.TestCase):
         for independent in (False, True):
             for action in ('hello', 'probe'):
                 with self.subTest(independent=independent, action=action):
-                    native, version, options, job, popen = self.mock_detection_runtime()
-                    with patch.dict(os.environ, {self.env_name: self.secret}, clear=False), \
-                            native as make_codex, version as get_version, options as native_options, \
-                            job as kill_job, popen as spawn:
+                    with self.mock_detection_runtime() as spawn:
                         with self.assertRaises(ProbeError):
                             Detection(effort='low', home=self.home, provider='gateway',
                                       target=TARGET, guard_action=action,
@@ -271,9 +245,7 @@ class IndependentApiRouteTests(unittest.TestCase):
     def test_custom_native_auth_without_base_url_keeps_parallel_three(self):
         write_config(self.home, 'custom', None, fields=('requires_openai_auth = true',))
         (self.home / 'auth.json').write_text('fixture')
-        native, version, options, job, popen = self.mock_detection_runtime()
-        with native as make_codex, version as get_version, options as native_options, \
-                job as kill_job, popen as spawn:
+        with self.mock_detection_runtime(env={}) as spawn:
             task = Detection(effort='medium', home=self.home, provider='custom', target=TARGET)
             try:
                 spawn.assert_called_once()

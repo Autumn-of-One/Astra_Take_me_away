@@ -20,8 +20,8 @@ from qt_controls import apply_skin_controls, TabButton, ChoiceBox, Disclosure, H
 from accounts import auth_signature
 from routing import DURABLE, AMBIGUOUS_HOST
 from dubias_local import (PROBE_COUNT, MODEL_BANK_URL, BANK_ERRORS, ModelBankRun, Detection, ProbeError,
-                          modelbank_task, pasted_samples, valid_bank_reply, manual_config,
-                          probe_parallel, batch_timeout, native_provider)
+                          modelbank_task, pasted_samples, valid_bank_reply, manual_snapshot,
+                          probe_parallel, batch_timeout)
 from round_history import speed_name
 from auto_probe import BANK_REASONS, REVIEW, PROBE_LEVELS, GRADE_RULE, Probe, Turn, probe_time
 
@@ -347,16 +347,7 @@ class ModelPanel(QDialog):
     def _manual_snapshot(self):
         if self.host._demo_mode:
             return None, ''
-        home = self.host.auto_probe.home
-        native = native_provider(home)
-        config = manual_config(home)
-        if config is None:
-            return None, native
-        try:
-            mtime = (home/'config.toml').stat().st_mtime
-        except OSError:
-            return None, native
-        return dict(config, mtime=mtime), native
+        return manual_snapshot(self.host.auto_probe.home)
 
     def _read_manual_config(self):
         self._config_snapshot, self._native_provider = self._manual_snapshot()
@@ -838,8 +829,11 @@ class ModelPanel(QDialog):
         self.bank_help.explain(self.ui, '需安装 Edge 或 Chrome。取题失败时不会发起模型请求。\n' + (
             '自动取题并回填 3 组数字，逐题抽测 3 组，失败组原题重试一次。最多 6 次，消耗额度或 API 费用。' if sequential
             else '自动取题并回填 3 组数字，失败组原题重试一次。最多 6 次，消耗额度或 API 费用。'))
-        self.probe_help.explain(self.ui, self.probe_notice() + ' 不发送聊天正文。')
-        self.review_cost.setVisible(bool(self.host.auto_probe.login and self.host.auto_probe.review_enabled))
+        turn = self.pending_probe.source.turn if self.pending_probe else (not from_config and watch.get('turn'))
+        auto = self.host.auto_probe
+        review = bool(turn and auto.login and auto.review_enabled and not self.host._demo_mode)
+        self.probe_help.explain(self.ui, self.probe_notice(sequential, review) + ' 不发送聊天正文。')
+        self.review_cost.setVisible(review)
         effort = self.task.effort if self.task and not self.task.manual else current
         self.bank_controls(effort)
         if self.task:
@@ -1137,15 +1131,12 @@ class ModelPanel(QDialog):
         self.hide()
         self.deleteLater()
 
-    def probe_notice(self):
-        sequential = self._parallel_count() == 1
-        if self.host.auto_probe.review_enabled:
-            if sequential:
-                return '依次请求 3 次，仅被拒的组换语言补测一次，最多 6 次。存疑或不一致时由 ModelBank 复核，失败组原题重试一次。复核额外消耗额度或 API 费用，两库合计最多 12 次。'
-            return '并发请求 3 次，仅被拒的组换语言补测一次，最多 6 次。存疑或不一致时由 ModelBank 复核，失败组原题重试一次。复核额外消耗额度或 API 费用，两库合计最多 12 次。'
-        if sequential:
-            return '依次请求 3 次，仅被拒的组换语言补测一次，最多 6 次。消耗额度或 API 费用。'
-        return '并发请求 3 次，仅被拒的组换语言补测一次，最多 6 次。消耗额度或 API 费用。'
+    @staticmethod
+    def probe_notice(sequential, review):
+        mode = '依次请求' if sequential else '并发请求'
+        cost = ('存疑或不一致时由 ModelBank 复核，失败组原题重试一次。复核额外消耗额度或 API 费用，两库合计最多 12 次。'
+                if review else '消耗额度或 API 费用。')
+        return mode + ' 3 次，仅被拒的组换语言补测一次，最多 6 次。' + cost
 
     def save_target(self, *, follow=False):
         auto = self.host.auto_probe
@@ -1333,7 +1324,9 @@ class ModelPanel(QDialog):
         self.model_status.setToolTip(target)
         self.request_hint.explain(self.ui, '每日首轮 · 按本地日期，首次发送消息时抽检，续聊也算。\n'
                                   '新对话首轮 · 每个新对话的首轮抽检一次。\n'
-                                  '随机抽检 · 每轮独立抽签，工具调用和重试不另算。默认 20%。\n\n' + self.probe_notice() + ' 不发送聊天正文，模型或档位未知时跳过。\n'
+                                  '随机抽检 · 每轮独立抽签，工具调用和重试不另算。默认 20%。\n\n'
+                                  + self.probe_notice(self._parallel_count() == 1, self.host.auto_probe.review_enabled)
+                                  + ' 不发送聊天正文，模型或档位未知时跳过。\n'
                                   '安装或更新后读到档位会抽检一次。同一轮命中多项只抽一批。')
         self.ui.set(self.auto_mode, auto.mode)
         self.all_off.setEnabled((enabled or auto.review_enabled) and not self.host._demo_mode)

@@ -1504,7 +1504,7 @@ class PanelTests(unittest.TestCase):
             f'experimental_bearer_token = "{token}"\n', encoding='utf-8')
         return home
 
-    def test_manual_probe_shows_custom_responses_config_without_auth_or_log(self):
+    def check_config_probe(self):
         self.win.auto_probe.effort_mode = 'follow'
         home = self.write_custom_responses_config('fixture/relay-alpha', 'low')
         self.assertFalse((home/'auth.json').exists())
@@ -1526,28 +1526,35 @@ class PanelTests(unittest.TestCase):
             self.assertEqual(kwargs['home'], home)
             self.assertIs(kwargs.get('independent'), True)
             panel.cancel()
+        return panel
+
+    def test_manual_probe_shows_custom_responses_config_without_auth_or_log(self):
+        self.check_config_probe()
 
     def test_manual_probe_config_overrides_old_log_model_and_effort(self):
-        self.win.auto_probe.effort_mode = 'follow'
-        home = self.write_custom_responses_config('fixture/relay-alpha', 'low')
         self.load_turn(model='fixture/old-log-model', provider='old-line')
-        self.assertFalse((home/'auth.json').exists())
+        panel = self.check_config_probe()
+        shown = panel.probe_heading.text() + '\n' + panel.identity.text()
+        self.assertNotIn('fixture/old-log-model', shown)
+        self.assertNotIn('High', shown)
+
+    def test_manual_review_notice_tracks_turn_and_config(self):
+        import dubias_local
+        self.load_turn()
+        self.win.auto_probe.login = 'fixture'
+        self.win.auto_probe.review_enabled = True
         self.click_region('model-probe')
         panel = self.win._watch_dialog
-        shown = panel.probe_heading.text() + '\n' + panel.identity.text()
-        self.assertIn('fixture/relay-alpha', shown)
-        self.assertNotIn('fixture/old-log-model', shown)
-        self.assertIn('Low', shown)
-        self.assertNotIn('High', shown)
-        with patch('astra_panel.Detection') as run:
-            QTest.mouseClick(panel.run_btn, Qt.LeftButton)
-            run.assert_called_once()
-            kwargs = run.call_args.kwargs
-            self.assertEqual(kwargs['target'], 'fixture/relay-alpha')
-            self.assertEqual(kwargs['effort'], 'low')
-            self.assertEqual(kwargs['provider'], 'relay')
-            self.assertIs(kwargs.get('independent'), True)
-            panel.cancel()
+        self.assertTrue(panel.review_cost.isVisible())
+        self.assertIn('12', panel.probe_help.toolTip())
+        self.write_custom_responses_config('fixture/relay-alpha', 'low')
+        with patch.object(dubias_local, '_probe_config', wraps=dubias_local._probe_config) as read:
+            panel._read_manual_config()
+            read.assert_called_once_with(self.win.auto_probe.home)
+        panel.refresh_effort()
+        self.assertFalse(panel.review_cost.isVisible())
+        self.assertIn('6', panel.probe_help.toolTip())
+        self.assertNotIn('复核', panel.probe_help.toolTip())
 
     def test_manual_probe_route_switch_does_not_send_on_first_click(self):
         self.write_custom_responses_config('fixture/relay-alpha', 'low')
