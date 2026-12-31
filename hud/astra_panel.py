@@ -154,12 +154,19 @@ class ScoreComparison(QFrame):
                 rank = self.ui('未收录')
             else:
                 rank = (f"Outside top {stats['shown']}" if self.ui.en else f"未进前 {stats['shown']}")
+            if stats['rank'] and stats.get('alias'):
+                rank += (' · alias' if self.ui.en else ' · 别名')
         elif name and name.casefold() == target.casefold():
             rank, percent = '#1', top
         position.setText(rank)
         match.setText(score_text(percent, web=index == 1))
-        position.setToolTip(self.ui('多个型号共用一个候选，无法计算单独的匹配概率。')
-                            if stats and stats['shared'] else target)
+        if stats and stats['shared']:
+            position.setToolTip(self.ui('多个型号共用一个候选，无法计算单独的匹配概率。'))
+        elif stats and stats.get('alias'):
+            label = 'Alias match: ' if self.ui.en else '别名匹配：'
+            position.setToolTip(self.ui(target + '\n' + label + stats['alias']))
+        else:
+            position.setToolTip(self.ui(target))
         match.setToolTip(self.ui('目标型号在该库内的相对概率。缺少数据时显示 —。'))
         winner.setText((name if len(name) < 28 else name[:15] + '…' + name[-11:]) or '—')
         winner.setToolTip(name)
@@ -260,6 +267,9 @@ class ModelPanel(QDialog):
         self.turn.blockSignals(False)
         self.translate_efforts()
         self.refresh()
+        if self.sample_source and self.independent_manual(self.sample_source) and not self.task:
+            # 独立抽测标题按当前语言重写这一处，避免残留切换前的标签。
+            self.show_samples(self.sample_source, follow=self.follow_samples, raw=self.raw_view)
         self.refresh_bank_history()
 
     def add_turn(self, text, ident=None):
@@ -637,7 +647,20 @@ class ModelPanel(QDialog):
             QApplication.clipboard().setText(value)
             self.ui.set(copies[index], '已复制')
 
+    def independent_manual(self, probe):
+        """当前配置的独立抽测记录不属于任何对话轮次，只作独立记录。"""
+        return bool(probe and probe.manual and not probe.source.turn)
+
+    def independent_name(self):
+        return self.ui('独立抽测')
+
+    def chat_tooltip(self, probe):
+        name = self.chat_name(probe)
+        return name if self.independent_manual(probe) else name + '\n' + probe.source.thread
+
     def chat_name(self, probe):
+        if self.independent_manual(probe):
+            return self.independent_name()
         thread = probe.source.thread
         if thread == '额度守护':
             return self.ui(thread)
@@ -648,20 +671,20 @@ class ModelPanel(QDialog):
         if not probe:
             widget.hide()
             return
+        independent = self.independent_manual(probe)
         title = self.chat_name(probe)
-        thread = probe.source.thread
         model = probe.target or '—'
         picked = probe.decision_model or '—'
         if widget is self.bank_origin and probe.bank_score and 'model' in probe.bank_score:
             picked = probe.bank_score['model']
-        caption = (self.ui('触发对话') + '  ' + title + '   ·   ' + self.ui('请求模型') + '  ' + model
+        lead = (title + '   ·   ' + self.ui('当前配置') if independent
+                else self.ui('触发对话') + '  ' + title)
+        caption = (lead + '   ·   ' + self.ui('请求模型') + '  ' + model
                    + ' / ' + effort_text(probe.source.effort) + ' / ' + (probe.source.provider or 'openai')
-                   + '   ·   ' + self.ui(probe.reason) + '   ·   ' + self.ui('指纹首选') + '  ' + picked
-                   + ('   ·   ' + self.ui('当前配置')
-                      if probe.manual and not probe.source.turn and probe.source.model else ''))
+                   + '   ·   ' + self.ui(probe.reason) + '   ·   ' + self.ui('指纹首选') + '  ' + picked)
         if widget.text() != caption:
             widget.setText(caption)
-        widget.setToolTip(title + '\n' + thread)
+        widget.setToolTip(self.chat_tooltip(probe))
         widget.show()
 
     def show_samples(self, probe, *, follow, raw=False):
@@ -679,7 +702,8 @@ class ModelPanel(QDialog):
             mode = '原始数字' if raw else '计分数字'
             if not slots:
                 mode = '此批未保存数字'
-            scope = '最近' if follow else '回看'
+            scope = (self.independent_name() if self.independent_manual(probe)
+                     else '最近' if follow else '回看')
             self.ui.set(self.sample_title, f'{scope} {probe_time(probe.finished_at)} · {probe.reason} · {mode}')
         else:
             self.ui.set(self.sample_title, '本对话暂无样本' if follow else '自填样本 · 不写入历史')
@@ -701,6 +725,9 @@ class ModelPanel(QDialog):
         if not force and not changed and not self.follow_samples:
             return
         latest = self.host._latest_probe()
+        if latest is None:
+            # 当前配置的手动记录不绑定对话，不参与浮窗或首行；但没有本对话记录时仍可回看。
+            latest = next((p for p in self.host.auto_probe.history if self.independent_manual(p)), None)
         if force or changed or latest is not self.sample_source:
             self.show_samples(latest, follow=True)
             self.show_saved_summary(latest)
@@ -1075,12 +1102,18 @@ class ModelPanel(QDialog):
                 p = self.pending_probe
                 self.refresh_bank_history(select=p)
             latest = self.host._latest_probe()
-            if not bank and self.pending_probe.source.thread == self.host.thread and latest is not self.pending_probe:
+            independent = self.independent_manual(self.pending_probe)
+            if not bank and independent:
+                self.show_samples(self.pending_probe, follow=False)
+            elif not bank and self.pending_probe.source.thread == self.host.thread and latest is not self.pending_probe:
                 self.show_samples(self.pending_probe, follow=False)
             elif latest is self.pending_probe or self.host.thread != self.sample_thread:
                 self.show_samples(latest, follow=True)
             if self.pending_probe.source.thread != self.host.thread:
-                self.ui.set(self.result_title, '其他对话的手动抽测 · ' + probe_time(self.pending_probe.finished_at))
+                heading = self.independent_name() if independent else self.ui('其他对话的手动抽测')
+                self.ui.set(self.result_title, heading + ' · ' + probe_time(self.pending_probe.finished_at))
+                # 此时空样本提示属于当前对话；不要被历史独立抽测回看覆盖刚完成的其他对话提示。
+                self.follow_samples = False
             self.pending_probe = None
             self.refresh_auto()
             self.host.draw()
@@ -1347,20 +1380,25 @@ class ModelPanel(QDialog):
                            for ident, name in names.items()}
         self.show_origin(self.sample_origin, self.sample_source)
         self.show_origin(self.bank_origin, self.bank_source)
+        thread_history = [p for p in auto.history
+                          if p.source.thread == self.host.thread and not self.independent_manual(p)]
         summary = f'{len(items)} 条' if items else '暂无抽检记录'
         if latest:
             summary += ' · 首行对应浮窗'
         elif (self.host.thread == self.host.confirmed_thread == self.host.load_target
-              and any(p.source.thread == self.host.thread for p in auto.history)
+              and thread_history
               and (self.host.loading or self.host.error)):
             summary += ' · 本对话历史抽检'
-        elif not self.host.loading and any(p.legacy and p.source.thread == self.host.thread for p in auto.history):
+        elif not self.host.loading and any(p.legacy for p in thread_history):
             summary += ' · 旧版记录仅供查看'
         elif items:
             if self.host.loading and self.host.follow and (not self.host.thread or self.host.thread != self.host.confirmed_thread):
                 summary += ' · 待确认对话'
             else:
-                summary += ' · 本对话暂无抽检'
+                if any(not self.independent_manual(p) for p in items):
+                    summary += ' · 本对话暂无抽检'
+                if any(self.independent_manual(p) for p in items):
+                    summary += ' · ' + self.independent_name()
         if auto.queue:
             summary += f' · {len(auto.queue)} 排队'
         self.ui.set(self.probe_status, auto.history_error or summary)
@@ -1378,13 +1416,14 @@ class ModelPanel(QDialog):
                  self.chat_name(p), p.reason,
                  effort_text(p.source.effort), p.decision_model if p.reviewed else p.status, p.samples_text,
                  f"{p.bank_score['percent']:.1f}%" if p.reviewed else p.confidence_text,
-                 p.verdict, p.lamp, p.source.thread, p.target, '抽检模型 · ' + (p.target or '—') + '\n' + p.explanation) for p in items]
+                 p.verdict, p.lamp, p.source.thread, self.chat_tooltip(p), p.target,
+                 '抽检模型 · ' + (p.target or '—') + '\n' + p.explanation) for p in items]
         if self.last_rows == rows:
             return
         table = self.probe_records
         table.setVisible(bool(rows))
         table.clear()
-        for stamp, at, pinned, name, reason, effort, status, used, confidence, verdict, signal, thread, target, detail in rows:
+        for stamp, at, pinned, name, reason, effort, status, used, confidence, verdict, signal, thread, where, target, detail in rows:
             item = QTreeWidgetItem([stamp, name, *map(self.ui, (reason, effort, status, used, confidence, verdict)), target or '—'])
             item.setToolTip(8, target or '—')
             if reason == 'ModelBank 原题':
@@ -1400,7 +1439,7 @@ class ModelPanel(QDialog):
                 item.setFont(0, font)
                 item.setForeground(0, QColor(self.palette_data['accent']))
             item.setToolTip(0, self.ui(time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(at)) if at else '等待完成'))
-            item.setToolTip(1, name + '\n' + thread)
+            item.setToolTip(1, where)
             item.setToolTip(3, self.ui('请求推理档位 · ' + effort))
             for column in (4, 5, 6, 7):
                 item.setToolTip(column, self.ui(status + ('\n' + detail if detail else '')))
@@ -1624,7 +1663,7 @@ class ModelPanel(QDialog):
             confidence = f"{p.bank_score['percent']:.1f}%" if scored else '—'
             item = QTreeWidgetItem([probe_time(p.finished_at), effort_text(p.source.effort), self.ui(winner),
                                     confidence, self.ui(p.status), p.confidence_text, self.chat_name(p), p.target or '—'])
-            item.setToolTip(6, self.chat_name(p) + '\n' + p.source.thread)
+            item.setToolTip(6, self.chat_tooltip(p))
             item.setToolTip(7, p.target or '—')
             item.setData(0, Qt.UserRole, p.finished_at)
             item.setToolTip(2, self.ui('抽检模型 · ' + p.target + '\n' + winner + '  ' + confidence))
@@ -1636,7 +1675,8 @@ class ModelPanel(QDialog):
             chrome = table.header().sizeHint().height() + table.horizontalScrollBar().sizeHint().height()
             table.setFixedHeight(chrome + 2*table.frameWidth() + max(25, table.sizeHintForRow(0))*min(3, len(rows)))
         if select is None and first and not self.bank_text:
-            select = next((p for p in rows if p.source.thread == self.host.thread), None)
+            select = next((p for p in rows if p.source.thread == self.host.thread
+                           and not self.independent_manual(p)), None)
         if select is not None:
             self.show_bank_record(select)
         elif self.bank_source and self.bank_source not in rows:

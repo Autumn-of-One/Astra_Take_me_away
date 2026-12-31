@@ -970,6 +970,167 @@ class AutoProbeTests(unittest.TestCase):
         saved.bank_score['target_stats']['shared']=True
         self.assertEqual(saved.signal,'uncertain')
 
+    def test_target_stats_alias_shape_full_id_first_and_validation(self):
+        from dubias_local import target_stats, valid_stats
+        stats = target_stats('Vendor/GPT-2x', [('gpt-2x', 93.1), ('gpt-5.3', 5.3)], 89)
+        self.assertEqual(stats, dict(rank=1, percent=93.1, total=89, shown=2, shared=False, alias='GPT-2x'))
+        self.assertTrue(valid_stats(stats))
+        plain = target_stats('gpt-2x', [('gpt-2x', 99)], 89)
+        self.assertEqual(plain, dict(rank=1, percent=99, total=89, shown=1, shared=False))
+        self.assertNotIn('alias', plain)
+        self.assertTrue(valid_stats(plain))
+        # 完整 ID 优先于去掉前缀后的别名，即使别名的排名更靠前。
+        exact = target_stats('Vendor/gpt-2x', [('gpt-2x', 99), ('vendor/GPT-2X', 1)], 89)
+        self.assertEqual(exact, dict(rank=2, percent=1, total=89, shown=2, shared=False))
+        self.assertTrue(valid_stats(exact))
+        missing = target_stats('vendor/gpt-2x', [('gpt-2x-mini', 99)], 89)
+        self.assertEqual(missing, dict(rank=None, percent=None, total=89, shown=1, shared=False))
+        self.assertTrue(valid_stats(missing))
+        for bad in ('', 'vendor/gpt-2x', ' gpt-2x', 'gpt-2x ', 'gpt_2x', 'gpt-6.3-astra/pro', None, 42):
+            self.assertFalse(valid_stats(dict(stats, alias=bad)), bad)
+        for bad in (dict(stats, rank=None, percent=None), dict(stats, rank=3),
+                    dict(stats, alias='gpt-2x', extra=True)):
+            self.assertFalse(valid_stats(bad), bad)
+        self.assertTrue(valid_stats(dict(stats, alias='gpt-6.3-astra')))
+
+    def test_alias_shared_candidates_stay_uncertain_without_fuzzy_matching(self):
+        from dubias_local import target_stats
+        shared = (('vendor/gpt-6-astra', 'gpt-6-astra', 'gpt-6-astra'),
+                  ('vendor/gpt-6.1-sol', 'gpt-6-astra', 'gpt-6.1-sol'),
+                  ('vendor/gpt-6.1-sol', 'gpt-6-astra/6.1-sol', 'gpt-6.1-sol'),
+                  ('vendor/gpt-6-astra', 'gpt-6-astra/6.1-sol', 'gpt-6-astra'))
+        for target, winner, alias in shared:
+            stats = target_stats(target, [(winner, 93.1), ('gpt-5.3', 5.3)], 89)
+            self.assertEqual(stats, dict(rank=1, percent=93.1, total=89, shown=2,
+                                         shared=True, alias=alias), target)
+            p = Probe(Turn('chat', 'shared', 1, True, 'high', model=TARGET), '手动三次', attempts=1, target=target)
+            p.ranked(dict(used=3, ranked=[(winner, .931), ('gpt-5.3', .053)], target_stats=stats))
+            self.assertEqual((p.signal, p.confidence_grade, p.lamp), ('uncertain', '', 'uncertain'), target)
+            self.assertEqual((p.verdict, p.decision_block), ('存疑', '共用候选，无法区分单一型号'))
+            self.assertIsNone(p.snapshot()['confidence'])
+        for target, name in (
+                ('vendor/gpt-2x', 'gpt-2'), ('vendor/gpt-2x', 'gpt-2x-mini'), ('vendor/gpt-2x', 'gpt2x'),
+                ('vendor/gpt-2x', 'other/gpt-2x'), ('vendor/gpt-2x', 'vendor/gpt-2x/extra'),
+                ('vendor/gpt-6.3-astra', 'gpt-6.3'), ('vendor/gpt-6.3-astra', 'gpt-6.30-astra'),
+                ('vendor/gpt-6.3-astra', 'gpt-6.3-astra-mini'), ('vendor/gpt-6.3-astra', 'gpt-6.3-astra/pro'),
+                ('vendor/gpt-6.3-astra', 'gpt-6-astra'), ('vendor/sub/gpt-2x', 'gpt-2x'),
+                ('bad prefix/gpt-2x', 'gpt-2x'), ('vendor/gpt-2x/', 'gpt-2x'), ('vendor/notgpt-2x', 'gpt-2x')):
+            stats = target_stats(target, [(name, 93.1), ('gpt-5.3', 5.3)], 89)
+            self.assertEqual(stats, dict(rank=None, percent=None, total=89, shown=2, shared=False), (target, name))
+            self.assertNotIn('alias', stats)
+            p = Probe(Turn('chat', 'fuzzy', 1, True, 'high', model=TARGET), '手动三次', attempts=1, target=target)
+            p.ranked(dict(used=3, ranked=[(name, .931), ('gpt-5.3', .053)], target_stats=stats))
+            self.assertEqual((p.signal, p.confidence_grade, p.lamp), ('mismatch', '较为可信', 'likely_mismatch'), (target, name))
+
+    def test_probe_accepts_route_alias_only_with_matching_local_evidence(self):
+        from dubias_local import target_stats
+        for target, winner, alias in (('vendor/gpt-2x', 'gpt-2x', 'gpt-2x'),
+                                      ('Vendor/GPT-6.3-Astra', 'GPT-6.3-Astra', 'GPT-6.3-Astra')):
+            stats = target_stats(target, [(winner, 93.1), ('gpt-5.3', 5.3)], 100)
+            self.assertEqual((stats['rank'], stats['percent'], stats['alias'], stats['shared']), (1, 93.1, alias, False))
+            p = Probe(Turn('chat', 'alias', 1, True, 'high', model=TARGET), '手动三次', attempts=1, target=target)
+            p.ranked(dict(used=3, ranked=[(winner, .931), ('gpt-5.3', .053)], target_stats=stats))
+            self.assertEqual((p.target, p.winner, p.signal, p.confidence_grade, p.lamp, p.verdict),
+                             (target, winner, 'match', '较为可信', 'likely_match', '一致 · 较为可信'))
+            self.assertEqual((p.snapshot()['target'], p.snapshot()['confidence']), (target, .931))
+            p.ranked(dict(used=3, ranked=[(winner, .931), ('gpt-5.3', .053)]))
+            self.assertEqual((p.winner, p.signal), (winner, 'mismatch'))
+            self.assertNotEqual(p.confidence_grade, '')
+            self.assertIn('alias', stats)
+            p.ranked(dict(used=3, ranked=[(winner, .931), ('gpt-5.3', .053)],
+                          target_stats=dict(stats, alias='other/' + alias)))
+            self.assertEqual((p.signal, p.lamp), ('mismatch', 'likely_mismatch'))
+            p.ranked(dict(used=3, ranked=[(winner, .931), ('gpt-5.3', .053)],
+                          target_stats=dict(stats, rank=None, percent=None)))
+            self.assertEqual((p.signal, p.lamp), ('mismatch', 'likely_mismatch'))
+        wrong = Probe(Turn('chat', 'alias', 1, True, 'high', model=TARGET), '手动三次', attempts=1, target='vendor/gpt-2x')
+        wrong.ranked(dict(used=3, ranked=[('gpt-6.3-astra', .931), ('gpt-5.3', .053)],
+                          target_stats=target_stats('vendor/gpt-2x', [('gpt-6.3-astra', 93.1), ('gpt-5.3', 5.3)], 100)))
+        self.assertEqual((wrong.signal, wrong.confidence_grade, wrong.lamp), ('mismatch', '较为可信', 'likely_mismatch'))
+        self.assertNotIn('alias', wrong.target_stats)
+        self.auto.record(wrong)
+        saved = self.make_probe().history[0]
+        self.assertEqual((saved.target, saved.winner, saved.signal), ('vendor/gpt-2x', 'gpt-6.3-astra', 'mismatch'))
+        self.assertNotIn('alias', saved.target_stats)
+
+    def test_alias_review_resolves_per_library_and_preserves_raw_target(self):
+        from auto_probe import REVIEW
+        from dubias_local import target_stats
+        target = 'vendor/gpt-2x'
+        def local():
+            return target_stats(target, [('gpt-2x', 93.1), ('gpt-5.3', 5.3)], 100)
+        def web():
+            return target_stats(target, [('GPT-2X', 98), ('gpt-5.3', 2)], 83)
+        p = Probe(Turn('chat', 'review', 1, True, 'high', model=TARGET), REVIEW,
+                  attempts=1, target=target, initial_signal='uncertain', review_of=1)
+        p.ranked(dict(used=3, ranked=[('gpt-2x', .931), ('gpt-5.3', .053)], target_stats=local()))
+        p.bank_score = dict(model='GPT-2X', percent=98, uncertain=False, target_stats=web())
+        self.assertEqual((p.target, p.winner, p.decision_model), (target, 'gpt-2x', 'GPT-2X'))
+        self.assertEqual((p.target_stats['alias'], p.bank_score['target_stats']['alias']), ('gpt-2x', 'gpt-2x'))
+        self.assertEqual((p.conflict, p.signal, p.confidence_grade, p.verdict),
+                         ('', 'match', '相当可信', '一致 · 相当可信'))
+        self.assertEqual(p.snapshot()['confidence'], .98)
+        self.auto.record(p)
+        restored = self.make_probe().history[0]
+        self.assertEqual((restored.target, restored.winner, restored.decision_model, restored.signal),
+                         (target, 'gpt-2x', 'GPT-2X', 'match'))
+        self.assertEqual((restored.target_stats, restored.bank_score), (p.target_stats, p.bank_score))
+        p.initial_signal = 'mismatch'
+        self.assertEqual((p.conflict, p.signal, p.confidence_grade, p.verdict, p.snapshot()['confidence']),
+                         ('两次抽检冲突', 'uncertain', '', '两次抽检冲突', None))
+        p.initial_signal = 'uncertain'
+        p.bank_score = dict(model='gpt-6.3-astra', percent=98, uncertain=False,
+                            target_stats=target_stats(target, [('gpt-6.3-astra', 98), ('gpt-5.3', 2)], 83))
+        self.assertEqual((p.conflict, p.signal, p.confidence_grade, p.verdict, p.snapshot()['confidence']),
+                         ('双库冲突', 'uncertain', '', '双库冲突', None))
+        # ModelBank 同名但只有 Dubias 的统计含 alias，不得跨库借用。
+        p.bank_score = dict(model='GPT-2X', percent=98, uncertain=False)
+        self.assertEqual((p.conflict, p.signal, p.confidence_grade), ('', 'uncertain', ''))
+        self.assertEqual((p.decision_block, p.verdict, p.snapshot()['confidence']),
+                         ('ModelBank 未确认收录目标', '存疑', None))
+        p.bank_score['target_stats'] = dict(p.target_stats, rank=None, percent=None)
+        self.assertEqual((p.conflict, p.signal, p.decision_block), ('', 'uncertain', 'ModelBank 未确认收录目标'))
+        p.bank_score = dict(model='GPT-2X', percent=98, uncertain=False, target_stats=web())
+        self.assertEqual((p.conflict, p.signal, p.confidence_grade), ('', 'match', '相当可信'))
+        shared = Probe(Turn('chat', 'shared-review', 1, True, 'high', model=TARGET), REVIEW,
+                       attempts=1, target='vendor/gpt-6-astra', initial_signal='uncertain', review_of=1)
+        shared.ranked(dict(used=3, ranked=[('gpt-6-astra', .931), ('gpt-5.3', .053)],
+                           target_stats=target_stats('vendor/gpt-6-astra', [('gpt-6-astra', 93.1), ('gpt-5.3', 5.3)], 89)))
+        shared.bank_score = dict(model='gpt-6-astra', percent=98, uncertain=False,
+                                 target_stats=target_stats('vendor/gpt-6-astra', [('gpt-6-astra', 98), ('gpt-5.3', 2)], 83))
+        self.assertEqual((shared.target_stats['shared'], shared.bank_score['target_stats']['shared']), (True, True))
+        self.assertEqual((shared.conflict, shared.signal, shared.confidence_grade, shared.verdict),
+                         ('', 'uncertain', '', '存疑'))
+        self.assertEqual(shared.decision_block, '共用候选，无法区分单一型号')
+        self.assertIsNone(shared.snapshot()['confidence'])
+
+    def test_route_alias_keeps_raw_target_and_matches_without_review(self):
+        from dubias_local import target_stats
+        target = 'vendor/gpt-2x'
+        auto = self.auto
+        auto.configure(False, True, 100)
+        task = self.detect.return_value
+        task.proc.poll.return_value = 0
+        task.used_compat = False
+        task.cli_version = ''
+        task.read.return_value = dict(used=3, ranked=[('gpt-2x', .931), ('gpt-5.3', .053)],
+            target_stats=target_stats(target, [('gpt-2x', 93.1), ('gpt-5.3', 5.3)], 100))
+        auto.consider([Turn('chat', 'raw', time.time()+1, True, 'high', 'vendor', model=target)])
+        self.assertEqual((auto.queue[0].target, auto.queue[0].source.model), (target, target))
+        auto.tick()
+        self.detect.assert_called_once_with(effort='medium', provider='vendor', target=target, home=self.home)
+        self.assertEqual(auto.running.target, target)
+        with patch('auto_probe.ModelBankRun') as bank:
+            auto.tick(manual_busy=True)
+            bank.assert_not_called()
+        done = auto.history[0]
+        self.assertEqual((done.target, done.winner, done.signal, done.confidence_grade),
+                         (target, 'gpt-2x', 'match', '较为可信'))
+        self.assertEqual(done.target_stats['alias'], 'gpt-2x')
+        self.assertFalse(auto.queue)
+        self.assertIsNone(auto.running)
+        self.assertIsNone(auto.task)
+
     def test_legacy_winners_have_no_verified_triple(self):
         rows = []
         for manual in (False, True):

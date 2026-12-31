@@ -205,29 +205,81 @@ def _number_slots(one):
     return slots
 
 
+_SHARED_MODELS = ('gpt-6-astra', 'gpt-6-astra/6.1-sol')
+_SHARED_TARGETS = ('gpt-6-astra', 'gpt-6.1-sol', 'gpt-6-astra/6.1-sol')
+_STANDARD_MODEL = re.compile(r'gpt-[a-z0-9]+(?:[.-][a-z0-9]+)*', re.I)
+_ROUTE_PREFIX = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.+:-]*')
+
+
+def _request_alias(target):
+    """仅返回请求 ID 中单段线路前缀后的合法标准模型名。"""
+    if not isinstance(target, str):
+        return ''
+    prefix, sep, alias = target.partition('/')
+    if (sep and _ROUTE_PREFIX.fullmatch(prefix) and '/' not in alias
+            and _STANDARD_MODEL.fullmatch(alias)):
+        return alias
+    return ''
+
+
 def target_stats(target, candidates, total):
-    """只在本机匹配请求 ID。排名从 1 开始，百分数统一为 0 到 100。"""
+    """只在本机匹配请求 ID；线路前缀别名成功时额外记录 alias。"""
     if not target or not candidates:
         return None
-    target = target.casefold()
+    wanted = target.casefold()
+    shown = len(candidates)
+
+    def found(rank, percent, shared, alias=None):
+        stats = dict(rank=rank, percent=percent, total=total, shown=shown, shared=shared)
+        if alias is not None:
+            stats['alias'] = alias
+        return stats
+
+    # 完整 ID 优先；只有找不到时，才尝试去掉单段线路前缀。
     for rank, (name, percent) in enumerate(candidates, 1):
         key = name.casefold()
-        # 上游将这两个型号列作一个候选，不能将组概率解释为单个型号的概率。
-        shared = (key in ('gpt-6-astra', 'gpt-6-astra/6.1-sol')
-                  and target in ('gpt-6-astra', 'gpt-6.1-sol', 'gpt-6-astra/6.1-sol'))
-        if key == target or shared:
-            return dict(rank=rank, percent=percent, total=total, shown=len(candidates), shared=shared)
-    return dict(rank=None, percent=None, total=total, shown=len(candidates), shared=False)
+        if key == wanted:
+            shared = key in _SHARED_MODELS and wanted in _SHARED_TARGETS
+            return found(rank, percent, shared)
+    # 上游将这两个型号列作一个候选，不能将组概率解释为单个型号的概率。
+    if wanted in _SHARED_TARGETS:
+        for rank, (name, percent) in enumerate(candidates, 1):
+            if name.casefold() in _SHARED_MODELS:
+                return found(rank, percent, True)
+    alias = _request_alias(target)
+    if alias:
+        # 前缀本身也是候选时，无法区分复合模型名与线路前缀，禁止回退到后缀。
+        prefix_key = target.partition('/')[0].casefold()
+        if any(name.casefold() == prefix_key for name, _ in candidates):
+            return found(None, None, False)
+        alias_key = alias.casefold()
+        for rank, (name, percent) in enumerate(candidates, 1):
+            key = name.casefold()
+            if key == alias_key:
+                shared = key in _SHARED_MODELS and alias_key in _SHARED_TARGETS
+                return found(rank, percent, shared, alias)
+        if alias_key in _SHARED_TARGETS:
+            for rank, (name, percent) in enumerate(candidates, 1):
+                if name.casefold() in _SHARED_MODELS:
+                    return found(rank, percent, True, alias)
+    return found(None, None, False)
 
 
 def valid_stats(stats):
-    if not isinstance(stats, dict) or set(stats) != {'rank','percent','total','shown','shared'}:
+    if not isinstance(stats, dict) or set(stats) not in (
+            {'rank','percent','total','shown','shared'}, {'rank','percent','total','shown','shared','alias'}):
         return False
     rank, percent, total, shown = (stats[k] for k in ('rank','percent','total','shown'))
-    return (type(shown) is int and 1 <= shown <= 10000 and type(stats['shared']) is bool
+    if not (type(shown) is int and 1 <= shown <= 10000 and type(stats['shared']) is bool
             and (total is None or type(total) is int and shown <= total <= 10000)
             and (rank is None and percent is None and not stats['shared'] or type(rank) is int and 1 <= rank <= shown
-                 and (percent is None or type(percent) in (float,int) and 0 <= percent <= 100)))
+                 and (percent is None or type(percent) in (float,int) and 0 <= percent <= 100))):
+        return False
+    if 'alias' in stats:
+        alias = stats['alias']
+        return (type(alias) is str and rank is not None
+                and _STANDARD_MODEL.fullmatch(alias) is not None)
+    return True
 
 
 def read_result(raw, code, target=''):

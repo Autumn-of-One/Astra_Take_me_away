@@ -997,3 +997,92 @@ class DetectionTests(unittest.TestCase):
         self.assertEqual(peak, 1)
         self.assertEqual(started[:3], prompts)
         self.assertEqual(started[3:], [prompts[0]])
+
+    def test_target_alias_prefers_full_id_and_keeps_the_requested_id(self):
+        from dubias_local import ModelBankRun, target_stats
+        target = 'relay/gpt-6.3-astra'
+        self.assertEqual(target_stats(target, [('gpt-6.3-astra', 93.1), ('gpt-5.3-astra', 5.3)], 2),
+                         dict(rank=1, percent=93.1, total=2, shown=2, shared=False, alias='gpt-6.3-astra'))
+        self.assertEqual(target_stats('relay/gpt-2x', [('gpt-2x', 93.1), ('gpt-6.3-astra', 5.3)], 7),
+                         dict(rank=1, percent=93.1, total=7, shown=2, shared=False, alias='gpt-2x'))
+        self.assertEqual(target_stats(target, [('gpt-6.3-astra', 5.3), (target, 93.1)], 8),
+                         dict(rank=2, percent=93.1, total=8, shown=2, shared=False))
+        with tempfile.TemporaryDirectory() as folder, \
+                patch('dubias_local.native_codex', return_value='codex.exe'), \
+                patch('dubias_local.KillJob'), patch('dubias_local.subprocess.Popen') as spawn:
+            home = Path(folder)
+            (home/'auth.json').touch()
+            task = Detection(effort='high', home=home, target=target)
+            try:
+                self.assertEqual(task.target, target)
+                argv = spawn.call_args.args[0]
+                self.assertEqual(argv[argv.index('--model') + 1], target)
+            finally:
+                task.close()
+            spawn.reset_mock()
+            bank = ModelBankRun(home=home, provider='', effort='high', target=target)
+            try:
+                self.assertEqual(bank.target, target)
+            finally:
+                bank.close()
+
+    def test_target_alias_preserves_shared_uncertainty_and_rejects_wrong_splits_or_fuzzy_names(self):
+        from dubias_local import target_stats
+        self.assertEqual(target_stats('gpt-6.1-sol', [('gpt-6-astra/6.1-sol', 88)], 83),
+                         dict(rank=1, percent=88, total=83, shown=1, shared=True))
+        self.assertEqual(target_stats('relay/gpt-6.1-sol',
+                                      [('gpt-6-astra/6.1-sol', 93.1), ('gpt-6.3-astra', 5.3)], 84),
+                         dict(rank=1, percent=93.1, total=84, shown=2, shared=True, alias='gpt-6.1-sol'))
+        self.assertEqual(target_stats('relay/gpt-6-astra',
+                                      [('gpt-6-astra', 93.1), ('gpt-6-astra/6.1-sol', 5.3)], 84),
+                         dict(rank=1, percent=93.1, total=84, shown=2, shared=True, alias='gpt-6-astra'))
+        for target, candidates in (
+            ('gpt-6-astra/6.1-sol', [('6.1-sol', 93.1), ('gpt-6.1-sol', 5.3)]),
+            ('gpt-6.3-astra/gpt-2x', [('gpt-2x', 93.1), ('gpt-6.3-astra', 5.3)]),
+            ('relay/gpt-6.3-astra-preview', [('gpt-6.3-astra', 93.1), ('gpt-6.3-astra-mini', 5.3)]),
+            ('relay/gpt-6.3-astra', [('gpt-6.3-astra-mini', 93.1), ('gpt-6.3', 5.3)]),
+            ('relay/gpt-2', [('gpt-2x', 93.1), ('gpt-6.3-astra', 5.3)]),
+            ('relay/gpt-2x', [('gpt-2', 93.1), ('gpt-6.3-astra', 5.3)]),
+            ('scope/relay/gpt-6.3-astra', [('gpt-6.3-astra', 93.1)]),
+            ('relay/6.1-sol', [('gpt-6-astra/6.1-sol', 93.1)]),
+        ):
+            with self.subTest(target=target):
+                self.assertEqual(target_stats(target, candidates, 2),
+                                 dict(rank=None, percent=None, total=2,
+                                      shown=len(candidates), shared=False))
+
+    def test_alias_stats_validate_and_flow_through_both_libraries(self):
+        from dubias_local import ModelBankRun, valid_bank_score, valid_stats
+        base = dict(rank=1, percent=93.1, total=84, shown=2, shared=False)
+        aliased = dict(base, alias='gpt-6.3-astra')
+        self.assertTrue(valid_stats(base))
+        self.assertTrue(valid_stats(aliased))
+        self.assertTrue(valid_stats(dict(base, alias='gpt-2x')))
+        for alias in ('', None, 42, 'relay/gpt-6.3-astra', 'gpt-6.3-astra extra'):
+            with self.subTest(alias=alias):
+                self.assertFalse(valid_stats(dict(aliased, alias=alias)))
+        self.assertFalse(valid_stats(dict(aliased, rank=None, percent=None)))
+        analysis = dict(used_outputs=3, probability_status='reference_calibrated',
+                        results=[dict(model='gpt-6.3-astra', probability=.931),
+                                 dict(model='gpt-5.3-astra', probability=.053)])
+        report = dict(bank=dict(models=84), scored_rounds=1, rounds=[dict(analysis=analysis)])
+        summary = read_result(json.dumps(report), 0, 'relay/gpt-6.3-astra')
+        stats = summary['target_stats']
+        self.assertTrue(valid_stats(stats))
+        self.assertEqual((stats['rank'], stats['total'], stats['shown'], stats['shared'], stats['alias']),
+                         (1, 84, 2, False, 'gpt-6.3-astra'))
+        self.assertAlmostEqual(stats['percent'], 93.1, places=7)
+        self.assertTrue(summary['covered'])
+        with tempfile.TemporaryDirectory() as folder:
+            run = ModelBankRun.__new__(ModelBankRun)
+            run.root = Path(folder)
+            run.target = 'relay/gpt-2x'
+            data = dict(model='gpt-2x', percent=93.1, uncertain=False,
+                        rows=[dict(model='gpt-2x', percent=93.1),
+                              dict(model='gpt-6.3-astra', percent=5.3)], total=84)
+            (run.root/'result.json').write_text(json.dumps(data), encoding='utf-8')
+            score = run._web_result('rank')
+            self.assertTrue(valid_bank_score(score))
+            self.assertEqual(score['target_stats'],
+                             dict(rank=1, percent=93.1, total=84, shown=2, shared=False, alias='gpt-2x'))
+            self.assertEqual(run.target, 'relay/gpt-2x')
