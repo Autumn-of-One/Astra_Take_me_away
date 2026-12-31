@@ -641,6 +641,7 @@ class Detection:
         self.manual = samples is not None
         self.independent = independent is True
         self.external_auth = False
+        self.config_signature = config_signature
         self.target = model_id(target)
         if not self.manual and not self.target:
             raise ProbeError('已跳过', '模型 ID 不可用，未发起请求。')
@@ -680,13 +681,16 @@ class Detection:
             else:
                 # 先校验线路，再启动任何 CLI 子进程。
                 provider_env = {}
+                settings, snapshot_proxy = _probe_config(home)
                 self.native_url, respect_proxy, self.external_auth = _provider_env(
                     home, provider, provider_env, independent=self.independent and not guard_action,
-                    config_signature=config_signature)
+                    config_signature=config_signature, config=(settings, snapshot_proxy))
                 if self.independent and not self.external_auth and not (home/'auth.json').is_file():
                     raise ProbeError('登录异常', '未检测到当前 Codex 登录，未发起抽检。')
                 if guard_action and provider_env and not self.native_url:
                     raise ProbeError('线路待核对', '额度守护仅使用本机订阅，不向自定义 API 地址发消息。')
+                if provider_env and config_signature is None:
+                    self.config_signature = _config_signature(settings, settings['model_providers'][provider])
                 # Dubias 走拒绝换题，ModelBank 只允许同一题号原题重试。两者互斥。
                 executable = native_codex(for_probe=True)
                 self.cli_version = cli_version(executable)

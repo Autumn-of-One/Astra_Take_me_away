@@ -208,6 +208,8 @@ class Probe:
     target_stats: dict | None = None
     review_of: float = 0
     initial_signal: str = ''
+    config_signature: bytes | None = None
+    independent: bool = False
 
     @property
     def reviewed(self):
@@ -566,7 +568,8 @@ class AutoProbe:
             at = math.nextafter(at, math.inf)
         return at
 
-    def record(self, probe, *, used_compat=False, cli_version='', native_url=False, review=False):
+    def record(self, probe, *, used_compat=False, cli_version='', native_url=False, review=False,
+               config_signature=None, independent=False):
         if self.login != auth_signature(self.home):
             return
         if probe.preflight_failed:
@@ -594,7 +597,8 @@ class AutoProbe:
                 and probe.reason not in BANK_REASONS and probe.used == PROBE_COUNT
                 and probe.signal in ('uncertain', 'mismatch') and probe.attempts and not probe.legacy):
             self.queue.appendleft(Probe(probe.source, REVIEW, target=probe.target, manual=probe.manual,
-                                        initial_signal=probe.signal, review_of=probe.finished_at))
+                                        initial_signal=probe.signal, review_of=probe.finished_at,
+                                        config_signature=config_signature, independent=probe.manual and independent is True))
         if not self.login:
             return
         # 数字样本随批次一起保留和淘汰，不保存题目、对话正文或登录内容。
@@ -602,6 +606,8 @@ class AutoProbe:
         entries, bank_replies, bank_scores, metadata = [], {}, {}, {}
         for entry in self.history:
             row = asdict(entry)
+            row.pop('config_signature', None)
+            row.pop('independent', None)
             row['source'].pop('model')
             extra = {k: row.pop(k) for k in ('covered', 'review_of', 'initial_signal', 'target_stats')}
             reply = row.pop('bank_reply')
@@ -884,8 +890,12 @@ class AutoProbe:
                     self.running = None
                     return
                 if self.running.reason == REVIEW:
+                    connection = self.connection
+                    if isinstance(self.running.config_signature, bytes):
+                        connection.update(config_signature=self.running.config_signature,
+                                          independent=self.running.independent)
                     self.task = ModelBankRun(effort=source.effort, provider=source.provider,
-                                             target=self.running.target, **self.connection)
+                                             target=self.running.target, **connection)
                     self.running.status = self.task.phase
                     return
                 self.task = Detection(effort=source.effort, provider=source.provider,
@@ -950,7 +960,8 @@ class AutoProbe:
         self.running.detail = detail
         if not self.sending_hello:
             self.record(self.running, review=not self.guard_batch, used_compat=bool(self.task and self.task.used_compat),
-                        cli_version=getattr(self.task, 'cli_version', ''), native_url=getattr(self.task, 'native_url', False))
+                        cli_version=getattr(self.task, 'cli_version', ''), native_url=getattr(self.task, 'native_url', False),
+                        config_signature=getattr(self.task, 'config_signature', None))
         self.task = self.running = self.guard_batch = None
 
     def cancel(self):

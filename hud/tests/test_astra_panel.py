@@ -1556,6 +1556,49 @@ class PanelTests(unittest.TestCase):
         self.assertIn('6', panel.probe_help.toolTip())
         self.assertNotIn('复核', panel.probe_help.toolTip())
 
+    def test_config_pasted_scores_follow_panel_but_history_keeps_original_target(self):
+        from auto_probe import Probe, Turn
+        self.write_custom_responses_config('relay/gpt-6.3-astra', 'medium')
+        self.load_turn(model='old-model', provider='other')
+        self.click_region('model-probe')
+        panel = self.win._watch_dialog
+        source = Probe(Turn('local', 'old', 1, False, 'high'), '手动三次', target='saved-model')
+        for bank in (False, True):
+            panel.choose_library(bank)
+            for edit in (panel.bank_inputs if bank else panel.inputs):
+                edit.setPlainText('1 2 3 ' * 100)
+            for saved in (None, source):
+                with self.subTest(bank=bank, history=bool(saved)), patch('astra_panel.Detection') as run:
+                    if bank:
+                        panel.bank_source = saved
+                        panel.score_bank()
+                    else:
+                        panel.sample_source = saved
+                        panel.run_probe(True)
+                    self.assertEqual(run.call_args.kwargs['target'], 'saved-model' if saved else 'relay/gpt-6.3-astra')
+                    panel.cancel()
+
+    def test_manual_bank_copy_without_login_rejects_later_account_change(self):
+        import json
+        from auto_probe import Probe, Turn
+        home = self.write_custom_responses_config('relay/gpt-6.3-astra', 'medium')
+        self.click_region('model-probe')
+        panel = self.win._watch_dialog
+        panel.choose_library(True)
+        reply = dict(set='a1b2c3d4-1234abcd-12345678', answers=['1 2 3 ' * 100] * 3)
+        panel.pending_probe = Probe(Turn('local', '', 1, False, 'medium', 'relay'), 'ModelBank 原题',
+                                    manual=True, attempts=1, bank_reply=reply)
+        panel.finish_probe()
+        with patch('astra_panel.QApplication.clipboard') as clipboard:
+            copy = clipboard.return_value.setText
+            panel.copy_bank_reply()
+            self.assertEqual(json.loads(copy.call_args.args[0]), reply)
+            (home/'auth.json').touch()
+            panel.copy_bank_reply()
+            self.win.auto_probe.reset_login()
+            panel.copy_bank_reply()
+            self.assertEqual(copy.call_count, 1)
+
     def test_manual_probe_route_switch_does_not_send_on_first_click(self):
         self.write_custom_responses_config('fixture/relay-alpha', 'low')
         self.click_region('model-probe')

@@ -908,7 +908,8 @@ class ModelPanel(QDialog):
                     samples = [dict(text=s['text'], expected_count=s['expected_count']) for s in slots]
                 else:
                     samples = pasted_samples([box.toPlainText() for box in self.inputs])
-                target = self.sample_source.target if self.sample_source else self.host.auto_probe.target(visible_watch(self.host))
+                target = (self.sample_source.target if self.sample_source
+                          else self._manual_values(visible_watch(self.host))[0])
                 self.task = Detection(samples, target=target)
             else:
                 auto = self.host.auto_probe
@@ -1077,6 +1078,8 @@ class ModelPanel(QDialog):
         used_compat = bool(self.task and self.task.used_compat)
         cli_version = getattr(self.task, 'cli_version', '')
         native_url = getattr(self.task, 'native_url', False)
+        config_signature = getattr(self.task, 'config_signature', None)
+        task_independent = getattr(self.task, 'independent', False) is True
         bank = self.pending_probe and self.pending_probe.reason == 'ModelBank 原题'
         if self.task:
             if bank and self.bank_one_click:
@@ -1091,7 +1094,8 @@ class ModelPanel(QDialog):
             if self.bank_one_click and bank and not self.pending_probe.bank_score:
                 self.pending_probe.bank_score = {'error':'task'}
             self.host.auto_probe.record(self.pending_probe, review=not bank, used_compat=used_compat,
-                                        cli_version=cli_version, native_url=native_url)
+                                        cli_version=cli_version, native_url=native_url,
+                                        config_signature=config_signature, independent=task_independent)
             if bank:
                 p = self.pending_probe
                 self.refresh_bank_history(select=p)
@@ -1773,7 +1777,9 @@ class ModelPanel(QDialog):
     def copy_bank_reply(self):
         reply = self.bank_payload()
         auto = self.host.auto_probe
-        if self.bank_source and (not auto.login or auto.login != auth_signature(auto.home)):
+        if self.bank_source and (auto.login != auth_signature(auto.home)
+                                 or not any(self.bank_source is p for p in auto.history)
+                                 or (not auto.login and not self.bank_source.manual)):
             self.ui.set(self.bank_status, '登录发生变化，请重新打开面板。')
             return
         if reply and valid_bank_reply(reply):
@@ -1789,7 +1795,8 @@ class ModelPanel(QDialog):
                        if slots and any(s['text'] for s in slots)
                        else pasted_samples([e.toPlainText() for e in self.bank_inputs]))
             self.stop_replay()
-            target = self.bank_source.target if self.bank_source else self.host.auto_probe.target(visible_watch(self.host))
+            target = (self.bank_source.target if self.bank_source
+                      else self._manual_values(visible_watch(self.host))[0])
             self.task = Detection(samples, target=target)
         except (ValueError, OSError) as exc:
             self.ui.set(self.bank_summary, str(exc))

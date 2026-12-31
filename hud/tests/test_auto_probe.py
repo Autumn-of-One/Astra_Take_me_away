@@ -251,6 +251,37 @@ class AutoProbeTests(unittest.TestCase):
             auto.tick()
             self.assertEqual(web.call_count,1)
 
+    def test_review_rechecks_original_route_and_keeps_manual_auth_in_memory(self):
+        from dubias_local import manual_snapshot
+        auto = self.auto
+        auto.configure(False, False)
+        config = self.home/'config.toml'
+        route = (f'model="{TARGET}"\nmodel_reasoning_effort="high"\nmodel_provider="relay"\n'
+                 '[model_providers.relay]\nbase_url="https://first.invalid/v1"\n'
+                 'requires_openai_auth=false\nexperimental_bearer_token="fixture-only"\n')
+        config.write_text(route, encoding='utf8')
+        snapshot, _ = manual_snapshot(self.home)
+        with patch('dubias_local.subprocess.Popen') as spawn, patch('dubias_local.KillJob'):
+            for changed in (False, True):
+                p = Probe(Turn('chat','t',time.time(),False,'high','relay'), '手动三次', manual=True, attempts=1)
+                p.ranked(dict(used=3, ranked=[(TARGET,.72),('other',.28)]))
+                auto.record(p, review=True, config_signature=snapshot['signature'], independent=True)
+                if changed:
+                    config.write_text(route.replace('first.invalid', 'second.invalid'), encoding='utf8')
+                auto.tick()
+                if changed:
+                    spawn.assert_not_called()
+                    self.assertIn('线路配置已更新', auto.history[0].detail)
+                else:
+                    spawn.assert_called_once()
+                    self.assertEqual(auto.task.config_signature, snapshot['signature'])
+                    self.assertTrue(auto.task.independent)
+                    auto.cancel()
+                    spawn.reset_mock()
+        saved = auto.history_path.read_text(encoding='utf8')
+        self.assertNotIn('config_signature', saved)
+        self.assertNotIn('fixture-only', saved)
+
     def test_cancel_review_preserves_first_result_without_replay_on_restart(self):
         from auto_probe import REVIEW
         initial = Probe(Turn('chat', 't', time.time(), False, 'high', 'custom', TARGET),
