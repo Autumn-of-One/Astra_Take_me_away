@@ -959,3 +959,41 @@ class DetectionTests(unittest.TestCase):
         task.proc.wait(timeout=30)
         with self.assertRaisesRegex(RejectedSample, '未出分'):
             task.read()
+
+    def test_serial_worker_keeps_original_question_order_and_caps_parallel_to_one(self):
+        import time
+        import worker
+
+        prompts = [f'fixture-serial-question-{i}' for i in range(3)]
+        started = []
+        active = peak = 0
+        failures = {prompts[0]}
+
+        def request(o, question):
+            nonlocal active, peak
+            active += 1
+            peak = max(peak, active)
+            started.append(question['prompt'])
+            time.sleep(0.02)
+            active -= 1
+            return dict(prompt=question['prompt'])
+
+        def parse(engine, future, question, timeout):
+            data = future.result()
+            if data['prompt'] in failures:
+                failures.remove(data['prompt'])
+                return dict(state='failed', error='fixture transient')
+            return dict(state='complete', expectedCount=300, text=' '.join(['1'] * 300))
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/'challenges.json'
+            path.write_text(json.dumps([dict(prompt=p, expected_count=300, languageId='zh') for p in prompts]), encoding='utf-8')
+            opts = worker.options(['--model', TARGET, '--codex-cli-path', 'mock', '--effort', 'high',
+                                   '--challenges', str(path), '--retries', '1', '--parallel', '1'])
+            with patch.object(worker, 'invoke', side_effect=request), \
+                    patch.object(worker, 'repeat', side_effect=request), \
+                    patch.object(worker, 'parse', side_effect=parse):
+                worker.run(opts, TOOLS)
+        self.assertEqual(peak, 1)
+        self.assertEqual(started[:3], prompts)
+        self.assertEqual(started[3:], [prompts[0]])

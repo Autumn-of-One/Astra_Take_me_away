@@ -1336,7 +1336,7 @@ EN = {
     "检查更新 · v": "Check for updates · v",
     "请求": "Request",
     "待抽测": "Pending",
-    "中 · 并发 ": " in progress · ",
+    "中 · 采集 ": " in progress · ",
     " 组，可在抽检设置中停止本次。": " samples. Stop in Probe settings.",
     "等待读取额度": "Waiting for quota",
     "分": "m",
@@ -1355,4 +1355,29 @@ EN = {
     "暂缺": "Missing",
     "待 ": "Pending ",
     "重置前": "Before reset",
+    "当前配置": "Current config",
+    "从 config.toml 读取当前线路，点击抽测时再次核对。":
+        "The route is read from config.toml and checked again before probing.",
+    "线路配置已更新，请核对后再次点击抽测。":
+        "The route changed. Check the updated settings and click again to probe.",
+    "该线路的认证配置冲突或不符合独立抽检条件。未发送请求。":
+        "The authentication settings conflict or are unsupported for this probe. No request sent.",
+    "逐题抽测 3 组": "Probe 3 samples sequentially",
+    "正在逐题抽测 3 组": "Probing 3 samples sequentially",
+    "正在逐题抽测 3 组数字。仅被拒的组换语言补测一次。":
+        "Probing 3 samples sequentially. Only rejected prompts retry once in another language.",
+    "依次请求 3 次，仅被拒的组换语言补测一次，最多 6 次。存疑或不一致时由 ModelBank 复核，失败组原题重试一次。复核额外消耗额度或 API 费用，两库合计最多 12 次。":
+        "3 sequential probes. Rejected prompts retry once in another language (6 calls max). ModelBank rechecks uncertain results or mismatches, retrying failed prompts once. Rechecks use extra quota or API credits. Both checks together use up to 12 calls.",
+    "依次请求 3 次，仅被拒的组换语言补测一次，最多 6 次。消耗额度或 API 费用。":
+        "3 sequential probes. Rejected prompts retry once in another language (6 calls max). Uses quota or API credits.",
+    "自动取题并回填 3 组数字，逐题抽测 3 组，失败组原题重试一次。最多 6 次，消耗额度或 API 费用。":
+        "Fetch 3 prompts and probe 3 samples sequentially. Failed prompts retry once unchanged. Up to 6 calls use quota or API credits.",
+    "自动取题 → 逐题抽测 3 组 → 双库计分，无需打开浏览器。":
+        "Fetch prompts → probe 3 samples sequentially → score in both libraries.",
+    "正在逐题抽测 3 组回复，请保留取题网页。":
+        "Probing 3 samples sequentially. Keep the original page open.",
+    "请按原题顺序填完三组纯数字回复，或清空输入后使用逐题抽测 3 组。":
+        "Paste three numeric replies in order, or clear inputs for a sequential probe.",
+    "点击逐题抽测 3 组即可自动取题。粘贴题组仅用于手动复测。":
+        "Click Probe to fetch prompts. Paste a task only for manual checks.",
 }

@@ -13,8 +13,9 @@ def options(argv):
     parser = argparse.ArgumentParser(allow_abbrev=False)
     for key in ("input", "codex-cli-path", "model", "effort", "challenges"):
         parser.add_argument("--" + key, dest=key)
-    for key, value in [("count", 3), ("parallel", 3), ("repeat", 1)]:
+    for key, value in [("count", 3), ("repeat", 1)]:
         parser.add_argument("--" + key, type=int, choices=[value])
+    parser.add_argument("--parallel", type=int, choices=[1, 3], default=3)
     parser.add_argument("--timeout", type=int, default=180)
     parser.add_argument("--retries", choices=["0", "1"], default="0")
     args = vars(parser.parse_args(argv))
@@ -127,7 +128,7 @@ def run(o, base):
     if len(qs) != 3:
         raise ValueError("Expected three questions")
     samples = [None] * 3
-    with ThreadPoolExecutor(3) as pool:
+    with ThreadPoolExecutor(o["parallel"]) as pool:
         tasks = {pool.submit(invoke, o, q): i for i, q in enumerate(qs)}
         second = {}
         for fut in as_completed(tasks):

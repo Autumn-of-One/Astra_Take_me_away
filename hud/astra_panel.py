@@ -13,13 +13,15 @@ from PySide6.QtWidgets import (
     QSpinBox, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
-from astra_watch import model_label, clock_text, effort_text, new_question, visible_watch, watch_turn
+from astra_watch import (model_label, model_id, probe_effort, clock_text, effort_text, new_question,
+                          visible_watch, watch_turn)
 from skin_art import dialog_edge
 from qt_controls import apply_skin_controls, TabButton, ChoiceBox, Disclosure, HelpDot, Summary, Switch, control_styles, setting_row
 from accounts import auth_signature
 from routing import DURABLE, AMBIGUOUS_HOST
-from dubias_local import (BATCH_TIMEOUT, PROBE_COUNT, MODEL_BANK_URL, BANK_ERRORS, ModelBankRun, Detection, ProbeError,
-                          modelbank_task, pasted_samples, valid_bank_reply)
+from dubias_local import (PROBE_COUNT, MODEL_BANK_URL, BANK_ERRORS, ModelBankRun, Detection, ProbeError,
+                          modelbank_task, pasted_samples, valid_bank_reply, manual_config,
+                          probe_parallel, batch_timeout, native_provider)
 from round_history import speed_name
 from auto_probe import BANK_REASONS, REVIEW, PROBE_LEVELS, GRADE_RULE, Probe, Turn, probe_time
 
@@ -173,6 +175,9 @@ class ModelPanel(QDialog):
         self.ui = host.ui
         self.task = None
         self.pending_probe = None
+        self._config_snapshot = None
+        self._native_provider = ''
+        self._config_changed = False
         self.chat_names = {}
         self.replay_job = self.replay_probe = None
         self.replays = {}
@@ -329,9 +334,31 @@ class ModelPanel(QDialog):
     def reset_copy(self):
         self.ui.set(self.copy_btn, '复制取样题')
 
-    def select(self, *, config=False):
+    def _manual_snapshot(self):
+        if self.host._demo_mode:
+            return None, ''
+        home = self.host.auto_probe.home
+        native = native_provider(home)
+        config = manual_config(home)
+        if config is None:
+            return None, native
+        try:
+            mtime = (home/'config.toml').stat().st_mtime
+        except OSError:
+            return None, native
+        return dict(config, mtime=mtime), native
+
+    def _read_manual_config(self):
+        self._config_snapshot, self._native_provider = self._manual_snapshot()
+        self._config_changed = False
+
+    def select(self, *, config=False, reload_config=False):
         page = self.config_scroll if config else self.digital
+        was_digital = self.stack.currentWidget() is self.digital
         self.stack.setCurrentWidget(page)
+        if page is self.digital and (reload_config or not was_digital):
+            # 只在进入手动页时取一次；定时刷新和库切换都不重读。
+            self._read_manual_config()
         self.probe_tab.setChecked(page is self.digital)
         self.config_tab.setChecked(page is self.config_scroll)
         self.keep_visible = self.centered or (page is self.digital and self.bank_choice.isChecked())
@@ -392,7 +419,7 @@ class ModelPanel(QDialog):
         self.centered = centered
         if centered:
             self.turn.setCurrentIndex(0)
-        self.select(config=not (probe or centered))
+        self.select(config=not (probe or centered), reload_config=bool(probe or centered))
         g = self.host.frameGeometry()
         host = self.host.host
         if centered and host:
@@ -629,7 +656,9 @@ class ModelPanel(QDialog):
             picked = probe.bank_score['model']
         caption = (self.ui('触发对话') + '  ' + title + '   ·   ' + self.ui('请求模型') + '  ' + model
                    + ' / ' + effort_text(probe.source.effort) + ' / ' + (probe.source.provider or 'openai')
-                   + '   ·   ' + self.ui(probe.reason) + '   ·   ' + self.ui('指纹首选') + '  ' + picked)
+                   + '   ·   ' + self.ui(probe.reason) + '   ·   ' + self.ui('指纹首选') + '  ' + picked
+                   + ('   ·   ' + self.ui('当前配置')
+                      if probe.manual and not probe.source.turn and probe.source.model else ''))
         if widget.text() != caption:
             widget.setText(caption)
         widget.setToolTip(title + '\n' + thread)
@@ -710,19 +739,80 @@ class ModelPanel(QDialog):
         else:
             self.probe_timer.stop()
 
+    def _manual_values(self, watch):
+        """固定目标优先；其次用新于配置的同线路对话，否则回退当前配置。"""
+        auto = self.host.auto_probe
+        config = self._config_snapshot
+        if config is not None:
+            try:
+                started = float(watch.get('start'))
+            except (TypeError, ValueError):
+                started = None
+            if (watch.get('provider') == config['provider'] and watch.get('turn')
+                    and watch.get('state') != 'conflict'
+                    and started is not None and started > config['mtime']
+                    and model_id(watch.get('probe_model')) and probe_effort(watch.get('probe_effort'))):
+                target = auto.override or model_id(watch.get('probe_model'))
+                effort = auto.sampling_effort(probe_effort(watch.get('probe_effort')))
+                return target, effort, watch.get('provider'), False
+            target = auto.override or config['model']
+            effort = auto.sampling_effort(config['effort']) if target else ''
+            return target, effort, config['provider'], True
+        target = auto.target(watch)
+        return (target, auto.sampling_effort(watch.get('probe_effort')) if target else '',
+                watch.get('provider') or '', False)
+
+    def _parallel_count(self, provider=None):
+        if provider is None:
+            provider = (self.pending_probe.source.provider if self.pending_probe
+                        else self._manual_values(visible_watch(self.host))[2])
+        actual = getattr(self.task, 'native_url', None) if self.task is not None else None
+        native_url = (actual if type(actual) is bool
+                      else bool(self._native_provider and provider == self._native_provider))
+        return probe_parallel(provider, native_url=native_url)
+
+    def _confirm_manual_config(self):
+        """点击发起前复核一次；变化时刷新显示并拦下本次请求。"""
+        current, native = self._manual_snapshot()
+        # 补全无效配置后可直接重试。切换已有原生别名仍须重新确认。
+        if current == self._config_snapshot and (native == self._native_provider or not self._native_provider):
+            self._native_provider = native
+            self._config_changed = False
+            return True
+        self._config_snapshot = current
+        self._native_provider = native
+        self._config_changed = True
+        self.refresh_effort()
+        return False
+
     def refresh_effort(self):
         watch = visible_watch(self.host)
-        target = self.pending_probe.target if self.pending_probe else self.host.auto_probe.target(watch)
-        current = self.host.auto_probe.sampling_effort(watch.get('probe_effort')) if target else ''
+        target, current, provider, from_config = self._manual_values(watch)
+        if self.pending_probe:
+            target = self.pending_probe.target
+            provider = self.pending_probe.source.provider
+            from_config = (self._config_snapshot is not None and not self.pending_probe.source.turn
+                           and bool(self.pending_probe.source.model))
+            if self.task and not self.task.manual:
+                current = self.task.effort
+        sequential = self._parallel_count(provider) == 1
         name = model_label(target)
         short = name if len(name) <= 33 else name[:17] + '…' + name[-14:]
         for heading in (self.probe_heading, self.bank_heading):
             self.ui.set(heading, '独立抽测  ·  ' + short)
             heading.setToolTip(target)
         info = ('自定义模型' if self.host.auto_probe.override else '跟随对话')
-        self.probe_guide.setText(self.ui(info))
+        if from_config:
+            self.ui.set(self.probe_guide, '自定义模型' if self.host.auto_probe.override else '当前配置')
+            self.probe_guide.setToolTip(self.ui('从 config.toml 读取当前线路，点击抽测时再次核对。'))
+        else:
+            self.ui.set(self.probe_guide, info)
+            self.probe_guide.setToolTip('')
+        self.bank_help.explain(self.ui, '需安装 Edge 或 Chrome。取题失败时不会发起模型请求。\n' + (
+            '自动取题并回填 3 组数字，逐题抽测 3 组，失败组原题重试一次。最多 6 次，消耗额度或 API 费用。' if sequential
+            else '自动取题并回填 3 组数字，失败组原题重试一次。最多 6 次，消耗额度或 API 费用。'))
         self.probe_help.explain(self.ui, self.probe_notice() + ' 不发送聊天正文。')
-        self.review_cost.setVisible(self.host.auto_probe.review_enabled)
+        self.review_cost.setVisible(bool(self.host.auto_probe.login and self.host.auto_probe.review_enabled))
         effort = self.task.effort if self.task and not self.task.manual else current
         self.bank_controls(effort)
         if self.task:
@@ -736,15 +826,16 @@ class ModelPanel(QDialog):
         elif not effort:
             caption = '等待读取本轮推理档位'
         else:
-            caption = f'并发抽测 3 组 · {effort_text(effort)} · 使用额度'
+            caption = (f'逐题抽测 3 组 · {effort_text(effort)} · 使用额度' if sequential
+                       else f'并发抽测 3 组 · {effort_text(effort)} · 使用额度')
         self.ui.set(self.bank_run, caption)
         if self.stack.currentWidget() is self.digital:
             if self.bank_choice.isChecked():
                 self.refresh_bank_history()
-            provider = self.pending_probe.source.provider if self.pending_probe else watch.get('provider')
-            identity = self.ui(f"独立抽测  ·  {short} / {effort_text(effort)} · {provider or '默认'}")
+            origin = self.ui('当前配置') + '  ·  ' if from_config else ''
+            identity = self.ui(f"独立抽测  ·  {origin}{short} / {effort_text(effort)} · {provider or '默认'}")
             self.identity.setText(self.identity.fontMetrics().elidedText(identity, Qt.ElideMiddle, max(200, self.width()-165)))
-            self.identity.setToolTip(target + ' · ' + (provider or 'openai'))
+            self.identity.setToolTip(target + ' · ' + (provider or 'openai') + (' · ' + self.ui('当前配置') if from_config else ''))
         latest = self.host._latest_probe()
         blocked = (latest and latest.preflight_failed and latest.source.provider == watch.get('provider', '')
                    and not self.task and not self.host.auto_probe.running)
@@ -758,6 +849,8 @@ class ModelPanel(QDialog):
             hint = 'ModelBank 复核 · 额外最多 6 次请求，消耗额度或 API 费用'
         if not hint and self.host.auto_probe.override and target != watch.get('probe_model'):
             hint = '固定目标与对话模型不同，结果仅在记录中显示。'
+        if self._config_changed:
+            hint = '线路配置已更新，请核对后再次点击抽测。'
         self.ui.set(self.route_hint, hint)
         self.route_hint.setVisible(bool(hint))
         if self.host.auto_probe.running:
@@ -768,7 +861,8 @@ class ModelPanel(QDialog):
         if not target:
             self.ui.set(self.run_btn, '等待读取模型')
             return
-        self.ui.set(self.run_btn, f'并发抽测 {PROBE_COUNT} 组 · {effort_text(effort)} · 使用额度' if effort else '等待本轮推理档位 · 暂不抽测')
+        label = f'{"逐题" if sequential else "并发"}抽测 {PROBE_COUNT} 组 · {effort_text(effort)} · 使用额度'
+        self.ui.set(self.run_btn, label if effort else '等待本轮推理档位 · 暂不抽测')
 
     def run_probe(self, manual, *, bank=False):
         self.stop_replay()
@@ -796,32 +890,50 @@ class ModelPanel(QDialog):
                 target = self.sample_source.target if self.sample_source else self.host.auto_probe.target(visible_watch(self.host))
                 self.task = Detection(samples, target=target)
             else:
-                watch = visible_watch(self.host)
-                effort = self.host.auto_probe.sampling_effort(watch.get('probe_effort'))
-                if not effort or self.host._demo_mode:
-                    raise ValueError('未读到本轮推理档位，未发起请求。')
                 auto = self.host.auto_probe
+                if self.host._demo_mode:
+                    raise ValueError('未读到本轮推理档位，未发起请求。')
                 if auto.login != auth_signature(auto.home):
                     raise ValueError('登录状态已变化，请重新打开面板。')
-                provider = watch.get('provider', '')
-                target = auto.target(watch)
+                if not self._confirm_manual_config():
+                    message = '线路配置已更新，请核对后再次点击抽测。'
+                    self.ui.set(self.result_title, '未开始')
+                    self.ui.set(self.result_msg, message)
+                    if bank:
+                        self.ui.set(self.bank_status, '未启动 · ' + message)
+                    return
+                watch = visible_watch(self.host)
+                target, effort, provider, from_config = self._manual_values(watch)
+                if not effort:
+                    raise ValueError('未读到本轮推理档位，未发起请求。')
                 if not target:
                     raise ValueError('模型 ID 不可用，未发起请求。')
-                source = Turn(self.host.thread, watch['turn'], time.time(), False, effort, provider,
-                              watch.get('probe_model', ''))
+                connection = auto.connection
+                if self._config_snapshot is not None:
+                    connection.update(independent=True, config_signature=self._config_snapshot['signature'])
+                thread = self.host.thread or ''
+                if from_config:
+                    # 当前配置不是某条历史日志：不绑定旧轮次，不污染逐轮核对。
+                    source = Turn(thread, '', time.time(), False, effort, provider,
+                                  self._config_snapshot['model'])
+                else:
+                    source = Turn(thread, watch.get('turn') or '', time.time(), False, effort,
+                                  provider, watch.get('probe_model', ''))
                 self.pending_probe = Probe(source, '手动抽测', '抽测中', target=target, manual=True)
                 if bank:
                     self.pending_probe.reason = 'ModelBank 原题'
                     if self.bank_text:
                         self.task = Detection(effort=effort, provider=provider, bank_task=self.bank_text,
-                                              target=target, **auto.connection)
+                                              target=target, **connection)
                         self.bank_confirm.setChecked(False)
                     else:
                         self.bank_one_click = True
-                        self.task = ModelBankRun(effort=effort, provider=provider, target=target, **auto.connection)
+                        self.task = ModelBankRun(effort=effort, provider=provider, target=target,
+                                                 **connection)
                         self.bank_summary.clear()
                 else:
-                    self.task = Detection(effort=effort, provider=provider, target=target, **auto.connection)
+                    self.task = Detection(effort=effort, provider=provider, target=target,
+                                          **connection)
                     self.pending_probe.reason = '手动三次'
                 self.pending_probe.attempts = 0 if self.bank_one_click else 1
         except ValueError as exc:
@@ -843,10 +955,16 @@ class ModelPanel(QDialog):
             return
         self.busy(True)
         self.ui.set(self.result_title, '正在本机计分…' if manual else '正在独立抽测…')
-        self.ui.set(self.result_msg, '正在载入参考库。' if manual else f'并发采集 {PROBE_COUNT} 组数字。仅被拒的组换语言补测一次。')
+        if manual:
+            self.ui.set(self.result_msg, '正在载入参考库。')
+        elif self._parallel_count(provider) == 1:
+            self.ui.set(self.result_msg, '正在逐题抽测 3 组数字。仅被拒的组换语言补测一次。')
+        else:
+            self.ui.set(self.result_msg, f'并发采集 {PROBE_COUNT} 组数字。仅被拒的组换语言补测一次。')
         if bank:
             self.ui.set(self.result_msg, 'ModelBank 原题 · 失败组原题重试一次。此处只显示 Dubias 本地评分。')
-            self.ui.set(self.bank_status, self.task.phase if self.bank_one_click else '正在采集原题回复，请保留原网页。')
+            phase = self.task.phase if self.bank_one_click else '正在采集原题回复，请保留原网页。'
+            self.ui.set(self.bank_status, phase)
 
     def poll_probe(self):
         task = self.task
@@ -883,7 +1001,9 @@ class ModelPanel(QDialog):
                 self.ui.set(self.bank_status, f'{task.phase} · 已用 {elapsed} 秒')
                 return
         elif task.proc.poll() is None:
-            if elapsed > (45 if task.manual else BATCH_TIMEOUT):
+            provider = self.pending_probe.source.provider if self.pending_probe else ''
+            native_url = getattr(task, 'native_url', False) is True
+            if elapsed > (45 if task.manual else batch_timeout(provider, native_url=native_url)):
                 self.finish_probe('超时', '抽测超时，可重新取样。')
                 self.ui.set(self.result_title, '检测超时')
                 self.ui.set(self.result_msg, '已停止本批请求。')
@@ -985,8 +1105,13 @@ class ModelPanel(QDialog):
         self.deleteLater()
 
     def probe_notice(self):
+        sequential = self._parallel_count() == 1
         if self.host.auto_probe.review_enabled:
+            if sequential:
+                return '依次请求 3 次，仅被拒的组换语言补测一次，最多 6 次。存疑或不一致时由 ModelBank 复核，失败组原题重试一次。复核额外消耗额度或 API 费用，两库合计最多 12 次。'
             return '并发请求 3 次，仅被拒的组换语言补测一次，最多 6 次。存疑或不一致时由 ModelBank 复核，失败组原题重试一次。复核额外消耗额度或 API 费用，两库合计最多 12 次。'
+        if sequential:
+            return '依次请求 3 次，仅被拒的组换语言补测一次，最多 6 次。消耗额度或 API 费用。'
         return '并发请求 3 次，仅被拒的组换语言补测一次，最多 6 次。消耗额度或 API 费用。'
 
     def save_target(self, *, follow=False):
@@ -1410,11 +1535,16 @@ class ModelPanel(QDialog):
         elif manual_return and not collecting:
             guide = '回到取题时的原网页，点「交给 Agent → 导入回复」，粘贴后点「检查并填入 → 查看检测结果」。'
         elif collecting:
-            guide = '自动取题 → 并发抽测 → 双库计分，无需打开浏览器。' if self.bank_one_click else '正在并发采集三组回复，请保留取题网页。'
+            if self._parallel_count() == 1:
+                guide = ('自动取题 → 逐题抽测 3 组 → 双库计分，无需打开浏览器。' if self.bank_one_click
+                         else '正在逐题抽测 3 组回复，请保留取题网页。')
+            else:
+                guide = '自动取题 → 并发抽测 → 双库计分，无需打开浏览器。' if self.bank_one_click else '正在并发采集三组回复，请保留取题网页。'
         elif review:
             guide = '核对下方三题均来自 ModelBank，且只要求输出数字。确认后才会显示抽测按钮。'
         elif checked and filled:
-            guide = '请按原题顺序填完三组纯数字回复，或清空输入后使用并发抽测。'
+            guide = ('请按原题顺序填完三组纯数字回复，或清空输入后使用逐题抽测 3 组。'
+                     if self._parallel_count() == 1 else '请按原题顺序填完三组纯数字回复，或清空输入后使用并发抽测。')
         else:
             guide = '' if (quick or checked) else '手动样本仅在本机计分。清空后可开始新一轮自动取题。'
         self.bank_guide.setVisible(bool(guide))
@@ -1448,7 +1578,9 @@ class ModelPanel(QDialog):
         self.bank_questions.clear()
         self.bank_confirm.setChecked(False)
         self.clear_bank_inputs()
-        self.ui.set(self.bank_status, '点击并发抽测即可自动取题。粘贴题组仅用于手动复测。')
+        self.ui.set(self.bank_status, ('点击逐题抽测 3 组即可自动取题。粘贴题组仅用于手动复测。'
+                                      if self._parallel_count() == 1
+                                      else '点击并发抽测即可自动取题。粘贴题组仅用于手动复测。'))
 
     def show_task_prompts(self, questions):
         self.bank_questions.setPlainText('\n\n'.join(

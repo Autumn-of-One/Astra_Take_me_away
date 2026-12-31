@@ -1519,7 +1519,7 @@ class HUDPainting:
             self._paint_probe_lamp(p, center, signal, theme, ink)
         signal_tip = '当前对话暂无新版三组抽检结果。旧版记录只在历史中显示。'
         if testing:
-            signal_tip = f'{running.reason}中 · 并发 {PROBE_COUNT} 组，可在抽检设置中停止本次。'
+            signal_tip = f'{running.reason}中 · 采集 {PROBE_COUNT} 组，可在抽检设置中停止本次。'
         elif latest:
             outcome = '' if latest.winner else ' · ' + latest.status
             signal_tip = f'{latest.reason} · 目标 {latest.target}{outcome}\n{latest.explanation}'

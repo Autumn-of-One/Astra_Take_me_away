@@ -1,4 +1,4 @@
-"""只观察桌面用户新发起的轮次，每批并发采集三组独立样本，批次间排队。"""
+"""只观察桌面用户新发起的轮次，每批采集三组独立样本，批次间排队。"""
 from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -19,8 +19,8 @@ from accounts import QuotaGuard, auth_signature, recent_limit_events, timestamp
 from catalog import local_rollout
 from astra_watch import TARGET, model_id, probe_effort, provider_id, turn_model
 from costs import price_identity
-from dubias_local import (BANK_ERRORS, BATCH_TIMEOUT, PROBE_COUNT, Detection, ModelBankRun, ProbeError,
-                          guard_subscription, valid_bank_reply, valid_bank_score, valid_proxy, valid_stats)
+from dubias_local import (BANK_ERRORS, PROBE_COUNT, Detection, ModelBankRun, ProbeError,
+                          batch_timeout, guard_subscription, valid_bank_reply, valid_bank_score, valid_proxy, valid_stats)
 from routing import UUID
 
 DEFAULT_PERCENT = 20
@@ -567,13 +567,15 @@ class AutoProbe:
             probe.detail = '回填已过滤越界数字或规范前导零，原始数字已保留。\n' + probe.detail
         probe.finished_at = self._unique_time(probe.finished_at or time.time())
         provider = (probe.source.provider or 'openai', probe.target.casefold())
-        if probe.status == '模型不可用':
-            self.paused_providers.add(provider)
-        elif probe.winner:
-            self.paused_providers.discard(provider)
+        turn_bound = not probe.manual or bool(probe.source.turn)
+        if turn_bound:
+            if probe.status == '模型不可用':
+                self.paused_providers.add(provider)
+            elif probe.winner:
+                self.paused_providers.discard(provider)
         self.history.appendleft(probe)
         # 只从刚完成的 Dubias 批次派生一次，恢复历史、读取状态和本地复算都不会发请求。
-        if (review and self.review_enabled and self.login and not self.demo
+        if (review and turn_bound and self.review_enabled and self.login and not self.demo
                 and probe.reason not in BANK_REASONS and probe.used == PROBE_COUNT
                 and probe.signal in ('uncertain', 'mismatch') and probe.attempts and not probe.legacy):
             self.queue.appendleft(Probe(probe.source, REVIEW, target=probe.target, manual=probe.manual,
@@ -616,6 +618,7 @@ class AutoProbe:
         """仅新版批次参与当前对话的灯色、完成时间与首行置顶。"""
         if thread:
             return max((p for p in self.history if not p.legacy and p.source.thread == thread
+                        and (not p.manual or p.source.turn)
                         and (target is None or p.target.casefold() == target.casefold())
                         and (provider is None or (p.source.provider or 'openai') == (provider or 'openai'))
                         and (p.reason != REVIEW or p.reviewed)
@@ -890,7 +893,7 @@ class AutoProbe:
                 self.running.bank_reply = self.task.bank_reply
                 self.running.bank_score = self.task.bank_score
             elif self.task.proc.poll() is None:
-                if time.monotonic() - self.task.start > BATCH_TIMEOUT:
+                if time.monotonic() - self.task.start > batch_timeout(self.running.source.provider, self.task.native_url):
                     self._finish('超时', '已停止本批请求。')
                 return
             result = self.task.read()

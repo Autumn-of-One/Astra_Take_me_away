@@ -1488,3 +1488,135 @@ class PanelTests(unittest.TestCase):
         self.assertIsNone(win._latest_probe())
         self.assertFalse(panel.probe_records.topLevelItem(0).font(0).bold())
         self.assertIn('本对话暂无抽检', panel.auto_status.toolTip())
+
+    def write_custom_responses_config(self, model, effort, *, provider='relay',
+                                       base_url='https://relay.invalid/v1', token='fixture-not-a-secret'):
+        home = self.win.meter.home
+        home.mkdir(parents=True, exist_ok=True)
+        (home/'config.toml').write_text(
+            f'model = "{model}"\n'
+            f'model_reasoning_effort = "{effort}"\n'
+            f'model_provider = "{provider}"\n'
+            f'[model_providers.{provider}]\n'
+            'wire_api = "responses"\n'
+            f'base_url = "{base_url}"\n'
+            'requires_openai_auth = false\n'
+            f'experimental_bearer_token = "{token}"\n', encoding='utf-8')
+        return home
+
+    def test_manual_probe_shows_custom_responses_config_without_auth_or_log(self):
+        self.win.auto_probe.effort_mode = 'follow'
+        home = self.write_custom_responses_config('fixture/relay-alpha', 'low')
+        self.assertFalse((home/'auth.json').exists())
+        self.click_region('model-probe')
+        panel = self.win._watch_dialog
+        self.assertIn('fixture/relay-alpha', panel.probe_heading.text())
+        self.assertIn('逐题', panel.run_btn.text())
+        self.assertIn('逐题', panel.bank_run.text())
+        self.assertIn('Low', panel.identity.text())
+        self.assertIn('Low', panel.run_btn.text())
+        self.assertTrue(panel.run_btn.isEnabled())
+        with patch('astra_panel.Detection') as run:
+            QTest.mouseClick(panel.run_btn, Qt.LeftButton)
+            run.assert_called_once()
+            kwargs = run.call_args.kwargs
+            self.assertEqual(kwargs['target'], 'fixture/relay-alpha')
+            self.assertEqual(kwargs['effort'], 'low')
+            self.assertEqual(kwargs['provider'], 'relay')
+            self.assertEqual(kwargs['home'], home)
+            self.assertIs(kwargs.get('independent'), True)
+            panel.cancel()
+
+    def test_manual_probe_config_overrides_old_log_model_and_effort(self):
+        self.win.auto_probe.effort_mode = 'follow'
+        home = self.write_custom_responses_config('fixture/relay-alpha', 'low')
+        self.load_turn(model='fixture/old-log-model', provider='old-line')
+        self.assertFalse((home/'auth.json').exists())
+        self.click_region('model-probe')
+        panel = self.win._watch_dialog
+        shown = panel.probe_heading.text() + '\n' + panel.identity.text()
+        self.assertIn('fixture/relay-alpha', shown)
+        self.assertNotIn('fixture/old-log-model', shown)
+        self.assertIn('Low', shown)
+        self.assertNotIn('High', shown)
+        with patch('astra_panel.Detection') as run:
+            QTest.mouseClick(panel.run_btn, Qt.LeftButton)
+            run.assert_called_once()
+            kwargs = run.call_args.kwargs
+            self.assertEqual(kwargs['target'], 'fixture/relay-alpha')
+            self.assertEqual(kwargs['effort'], 'low')
+            self.assertEqual(kwargs['provider'], 'relay')
+            self.assertIs(kwargs.get('independent'), True)
+            panel.cancel()
+
+    def test_manual_probe_route_switch_does_not_send_on_first_click(self):
+        self.write_custom_responses_config('fixture/relay-alpha', 'low')
+        self.click_region('model-probe')
+        panel = self.win._watch_dialog
+        self.assertIn('fixture/relay-alpha', panel.probe_heading.text())
+        self.assertIn('Medium', panel.run_btn.text())
+        self.write_custom_responses_config('fixture/relay-beta', 'high', provider='relay-b',
+                                           base_url='https://relay-b.invalid/v1', token='fixture-other-token')
+        self.assertTrue(panel.run_btn.isEnabled())
+        with patch('astra_panel.Detection') as run:
+            QTest.mouseClick(panel.run_btn, Qt.LeftButton)
+            run.assert_not_called()
+
+    def test_manual_probe_prioritizes_fixed_or_fresh_same_provider_log_over_config(self):
+        import os
+        import time
+        from datetime import datetime, timezone
+        auto = self.win.auto_probe
+        auto.effort_mode = 'follow'
+        home = self.write_custom_responses_config('fixture/config-model', 'low')
+        config = home / 'config.toml'
+        config_time = int(time.time()) - 120
+        os.utime(config, (config_time, config_time))
+        start = config_time + 10
+        stamp = datetime.fromtimestamp(start, timezone.utc).isoformat()
+        tail = SessionTelemetry(Path('unused'), 'local')
+        tail.consume(dict(type='event_msg', timestamp=stamp,
+                          payload=dict(type='task_started', turn_id='fresh')))
+        tail.consume(dict(type='turn_context', timestamp=stamp,
+                          payload=dict(model='fixture/new-log-model', effort='high',
+                                       turn_id='fresh', model_provider='relay')))
+        self.win.accept_tail(tail)
+        watch = self.win.model_watch[1]
+        self.assertGreater(watch['start'], os.stat(config).st_mtime)
+        self.assertNotEqual(watch['state'], 'conflict')
+        self.click_region('model-probe')
+        panel = self.win._watch_dialog
+        shown = panel.probe_heading.text() + '\n' + panel.identity.text()
+        self.assertIn('fixture/new-log-model', shown)
+        self.assertNotIn('fixture/config-model', shown)
+        self.assertIn('High', panel.run_btn.text())
+        with patch('astra_panel.Detection') as run:
+            QTest.mouseClick(panel.run_btn, Qt.LeftButton)
+            run.assert_called_once()
+            kwargs = run.call_args.kwargs
+            self.assertEqual(kwargs['target'], 'fixture/new-log-model')
+            self.assertEqual(kwargs['effort'], 'high')
+            self.assertEqual(kwargs['provider'], 'relay')
+            self.assertIs(kwargs.get('independent'), True)
+            self.assertEqual(panel.pending_probe.source.turn, 'fresh')
+            panel.cancel()
+        auto.override = 'fixture/fixed-model'
+        with patch('astra_panel.Detection') as run:
+            panel.refresh()
+            QTest.mouseClick(panel.run_btn, Qt.LeftButton)
+            run.assert_called_once()
+            self.assertEqual(run.call_args.kwargs['target'], 'fixture/fixed-model')
+            self.assertEqual(run.call_args.kwargs['effort'], 'high')
+            self.assertIs(run.call_args.kwargs.get('independent'), True)
+            panel.cancel()
+        auto.override = ''
+        os.utime(config, (start + 10, start + 10))
+        panel._read_manual_config()
+        old_values = panel._manual_values(watch)
+        self.assertEqual(old_values[:3], ('fixture/config-model', 'low', 'relay'))
+        os.utime(config, (config_time, config_time))
+        panel._read_manual_config()
+        conflict_values = panel._manual_values(dict(watch, state='conflict'))
+        self.assertEqual(conflict_values[:3], ('fixture/config-model', 'low', 'relay'))
+        no_turn_values = panel._manual_values(dict(watch, turn=''))
+        self.assertEqual(no_turn_values[:3], ('fixture/config-model', 'low', 'relay'))

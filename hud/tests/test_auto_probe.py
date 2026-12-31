@@ -1060,3 +1060,20 @@ class AutoProbeTests(unittest.TestCase):
         self.assertTrue(restored.history_error)
         self.assertFalse(restored.history)
         self.detect.assert_not_called()
+
+    def test_latest_skips_manual_record_without_turn_but_keeps_it_in_history(self):
+        empty = Probe(Turn('chat', '', time.time() - 5, False, 'high', model=TARGET),
+                      '手动三次', manual=True, attempts=1, target=TARGET)
+        empty.ranked(dict(used=3, ranked=[(TARGET, .99), ('other', .01)]))
+        self.auto.record(empty)
+        self.assertIsNone(self.auto.latest('chat'))
+        self.assertIn(empty, self.auto.history)
+        current = Probe(Turn('chat', 'turn-1', time.time() - 10, False, 'high', model=TARGET),
+                        '手动三次', manual=True, attempts=1, target=TARGET)
+        current.ranked(dict(used=3, ranked=[(TARGET, .99), ('other', .01)]))
+        self.auto.record(current)
+        self.assertIs(self.auto.latest('chat'), current)
+        self.assertEqual(list(self.auto.history), [current, empty])
+        restored = self.make_probe()
+        self.assertEqual(restored.latest('chat').source.turn, current.source.turn)
+        self.assertEqual([p.source.turn for p in restored.history], ['turn-1', ''])
