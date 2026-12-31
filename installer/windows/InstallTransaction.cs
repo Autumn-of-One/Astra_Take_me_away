@@ -21,10 +21,11 @@ internal static class InstallTransaction
     const string Inventory = ".astra-files";
     const string Exe = "AstraHUD.exe";
     const string Run = @"Software\Microsoft\Windows\CurrentVersion\Run";
+    const string FallbackJournal = ".astra-setup-state";
     const int Recovered = 1, Retained = 2, Pending = 3, Blocked = 4, CleanupPending = 5;
     const int StopFailed = 20, BackupFailed = 21, SwitchFailed = 22, RegisterFailed = 23,
               InvalidPayload = 24, NoSpace = 25, Conflict = 26;
-    static string id, version, package, journal, reg;
+    static string id, version, package, journal, primaryJournal, reg;
     static readonly string Plugin = AppDomain.CurrentDomain.BaseDirectory;
     static readonly JavaScriptSerializer Json = new JavaScriptSerializer { MaxJsonLength = 32 * 1024 * 1024 };
     static readonly StringComparer Paths = StringComparer.OrdinalIgnoreCase;
@@ -63,6 +64,29 @@ internal static class InstallTransaction
     static string App(string root) { return At(root, "app"); }
     static string Backup(State s) { return At(s.Old, ".rollback"); }
     static string Stage(State s) { return At(s.Target, ".incoming"); }
+
+    static string RegisteredFallbackJournal()
+    {
+        string location = Value("InstallLocation");
+        if (location == null || !location.StartsWith("s", StringComparison.Ordinal) || location.Length < 2)
+            return null;
+        string root = location.Substring(1);
+        if (!Path.IsPathRooted(root)) return null;
+        string fallback = At(root, FallbackJournal);
+        if (Attributes(fallback) == null) return null;
+        CheckRoot(root);
+        Regular(fallback, false);
+        return fallback;
+    }
+
+    static void ResolveJournal()
+    {
+        FileAttributes? primary = Attributes(primaryJournal);
+        if (primary != null) Regular(primaryJournal, false);
+        string fallback = RegisteredFallbackJournal();
+        if (primary != null && fallback != null) throw new IOException("Conflicting setup journals");
+        journal = fallback ?? primaryJournal;
+    }
 
     // File.Exists/Directory.Exists hide access errors. Absence must be explicit.
     static FileAttributes? Attributes(string path)
@@ -186,6 +210,7 @@ internal static class InstallTransaction
 
     static State Load()
     {
+        ResolveJournal();
         State s = Json.Deserialize<State>(ReadProtected(journal, "/transaction"));
         Require(s.Product == id && !string.IsNullOrEmpty(s.IncomingId));
         CheckRoot(s.Target);
@@ -500,6 +525,7 @@ internal static class InstallTransaction
 
     static int Begin(string old, string dest, bool auto)
     {
+        ResolveJournal();
         Require(Attributes(journal) == null && Value("InstallLocation") == (old == "" ? null : "s"+old));
         CheckRoot(dest);
         var s = new State { Product = id, Version = version, Old = old, Target = dest, Auto = auto,
@@ -520,7 +546,22 @@ internal static class InstallTransaction
             available < (ulong)Entries(package).Sum(e => e.Size + 4096) + 4194304) return NoSpace;
         Require(CreateDirectory(Stage(s), IntPtr.Zero));
         s.IncomingId = Identity(Stage(s));
-        try { Save(s, "staging"); }
+        try
+        {
+            try { Save(s, "staging"); }
+            catch (UnauthorizedAccessException)
+            {
+                // 仅同目录旧版升级首次落盘且主日志仍不存在时，改存安装根下的备用日志。
+                if (old == "" || !Paths.Equals(dest, old) || Attributes(primaryJournal) != null)
+                    throw;
+                CheckRoot(old);
+                string fallback = At(old, FallbackJournal);
+                if (Attributes(fallback) != null) throw;
+                s.Phase = null;
+                journal = fallback;
+                Save(s, "staging");
+            }
+        }
         catch
         {
             if (s.IncomingId != null && Identity(Stage(s)) == s.IncomingId) Directory.Delete(Stage(s));
@@ -664,6 +705,7 @@ internal static class InstallTransaction
 
     static int Recover()
     {
+        ResolveJournal();
         if (Attributes(journal) == null) return 0;
         State s = Load();
         Trace("recover " + s.Phase);
@@ -717,6 +759,7 @@ internal static class InstallTransaction
 
     static int Uninstall(string root)
     {
+        ResolveJournal();
         CheckRoot(root);
         Require(Value("InstallLocation") == "s"+root && Attributes(journal) == null);
         string dir = App(root), identity = Identity(dir);
@@ -760,7 +803,8 @@ internal static class InstallTransaction
                 package = input.ReadToEnd();
             }
             reg = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\" + id;
-            journal = At(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), id + ".setup-state");
+            primaryJournal = At(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), id + ".setup-state");
+            journal = primaryJournal;
             using (var mutex = new Mutex(false, @"Local\" + id + "-SetupWorker"))
             {
                 try { if (!mutex.WaitOne(10000)) return Blocked; }
